@@ -126,12 +126,39 @@
   let activeConvId = messagesContainer.dataset.convId ? Number(messagesContainer.dataset.convId) : null;
   const activeProvider = messagesContainer.dataset.provider || "mock";
   let pendingInference = null;
+  let displayedPreview = null;
+  let activePreviewController = null;
+  let activePreviewRequestId = 0;
   let searchInFlight = false;
   let inferInFlight = false;
+
+  function invalidatePendingPreview() {
+    activePreviewRequestId++;
+    if (activePreviewController) {
+      activePreviewController.abort();
+      activePreviewController = null;
+    }
+    pendingInference = null;
+    displayedPreview = null;
+    const bar = document.getElementById("pending-action-bar");
+    if (bar) bar.classList.add("hidden");
+    const dialog = document.getElementById("preview-dialog");
+    if (dialog && typeof dialog.close === "function" && dialog.open) {
+      dialog.close();
+    }
+  }
+
+  const docScopeSelect = document.getElementById("doc-scope-select");
+  if (docScopeSelect) {
+    docScopeSelect.addEventListener("change", () => {
+      invalidatePendingPreview();
+    });
+  }
 
   const newConvBtn = document.getElementById("new-conv-btn");
   if (newConvBtn) {
     newConvBtn.addEventListener("click", async () => {
+      invalidatePendingPreview();
       showGlobalError("");
       try {
         const resp = await fetch("/api/conversations", {
@@ -153,6 +180,7 @@
 
   document.querySelectorAll(".delete-conv-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      invalidatePendingPreview();
       const id = btn.dataset.convId;
       if (!confirm("Delete this conversation?")) return;
       try {
@@ -181,6 +209,7 @@
       const btn = document.getElementById("upload-btn");
       if (!fileInput.files || fileInput.files.length === 0) return;
 
+      invalidatePendingPreview();
       btn.disabled = true;
       status.className = "status-msg";
       status.textContent = "Uploading...";
@@ -213,6 +242,7 @@
 
   document.querySelectorAll(".delete-doc-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      invalidatePendingPreview();
       const id = btn.dataset.docId;
       if (!confirm("Delete this document and remove it from the search index?")) return;
       try {

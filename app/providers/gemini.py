@@ -7,7 +7,7 @@ import re
 import socket
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from app.auth import redact_secrets
 from app.config import MAX_PROVIDER_RESPONSE_BYTES
@@ -29,6 +29,15 @@ _CITATION_RE = re.compile(r"\[(S\d+)\]")
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects to prevent credential leakage or scheme downgrade."""
+
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        raise ProviderResponseError("HTTP redirect blocked from inference endpoint.")
+
+
 class GeminiProvider(InferenceProvider):
     """Calls the Gemini Developer API generateContent endpoint over HTTPS."""
 
@@ -42,22 +51,24 @@ class GeminiProvider(InferenceProvider):
         api_key: str,
         model: str,
         max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+        transport: Callable[[urllib.request.Request, float], Any] | None = None,
     ) -> None:
         self._api_key = (api_key or "").strip()
-        self._model = (model or "gemini-2.5-flash").strip()
+        self._model = (model or "").strip()
         self._max_response_bytes = max_response_bytes
+        self._transport = transport
 
     def _endpoint_url(self) -> str:
-        if not _MODEL_NAME_RE.match(self._model):
-            raise ProviderConfigError("Configured GEMINI_MODEL name contains invalid characters.")
+        if not self._model or not _MODEL_NAME_RE.match(self._model):
+            raise ProviderConfigError("Configured GEMINI_MODEL name contains invalid characters or is missing.")
         return f"{_GEMINI_API_BASE}/{self._model}:generateContent"
 
     def status(self) -> ProviderStatus:
-        configured = bool(self._api_key) and bool(_MODEL_NAME_RE.match(self._model))
+        configured = bool(self._api_key) and bool(self._model) and bool(_MODEL_NAME_RE.match(self._model))
         if not self._api_key:
             note = "GEMINI_API_KEY is not configured in the server environment."
-        elif not _MODEL_NAME_RE.match(self._model):
-            note = "GEMINI_MODEL is invalid."
+        elif not self._model or not _MODEL_NAME_RE.match(self._model):
+            note = "GEMINI_MODEL is not configured or invalid."
         else:
             note = "API key configured server-side. External requests require explicit preview and confirmation."
         return ProviderStatus(
@@ -65,7 +76,7 @@ class GeminiProvider(InferenceProvider):
             display_name=self.display_name,
             is_external=True,
             configured=configured,
-            model=self._model,
+            model=self._model or "(unconfigured)",
             note=note,
         )
 
@@ -156,24 +167,35 @@ class GeminiProvider(InferenceProvider):
             raise ProviderConfigError("Gemini endpoint must use HTTPS.")
 
         timeout = max(1, min(int(request.timeout_seconds), 120))
+
+        def _default_transport(req: urllib.request.Request, t_sec: float) -> Any:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            return opener.open(req, timeout=t_sec)
+
+        transport_fn = self._transport or _default_transport
+
+        resp = None
         try:
-            with urllib.request.urlopen(http_req, timeout=timeout) as resp:
-                raw_body = resp.read(self._max_response_bytes + 1)
-                if len(raw_body) > self._max_response_bytes:
-                    raise ProviderResponseError("Gemini response exceeded the maximum allowed size.")
+            resp = transport_fn(http_req, timeout)
+            raw_body = resp.read(self._max_response_bytes + 1)
+            if len(raw_body) > self._max_response_bytes:
+                raise ProviderResponseError("Gemini response exceeded the maximum allowed size.")
         except urllib.error.HTTPError as exc:
-            status_code = exc.code
-            if status_code in (401, 403):
-                raise ProviderAuthError("Gemini authentication failed. Check GEMINI_API_KEY and model access.") from exc
-            if status_code == 429:
-                raise ProviderRateLimitError("Gemini rate limit or quota exceeded. Please try again later.") from exc
-            if status_code == 404:
-                raise ProviderConfigError(
-                    f"Gemini model '{self._model}' was not found or is unavailable for this API version."
-                ) from exc
-            if status_code >= 500:
-                raise ProviderNetworkError(f"Gemini service error (HTTP {status_code}).") from exc
-            raise ProviderResponseError(f"Gemini rejected the request (HTTP {status_code}).") from exc
+            try:
+                status_code = exc.code
+                if status_code in (401, 403):
+                    raise ProviderAuthError("Gemini authentication failed. Check GEMINI_API_KEY and model access.") from exc
+                if status_code == 429:
+                    raise ProviderRateLimitError("Gemini rate limit or quota exceeded. Please try again later.") from exc
+                if status_code == 404:
+                    raise ProviderConfigError(
+                        f"Gemini model '{self._model}' was not found or is unavailable for this API version."
+                    ) from exc
+                if status_code >= 500:
+                    raise ProviderNetworkError(f"Gemini service error (HTTP {status_code}).") from exc
+                raise ProviderResponseError(f"Gemini rejected the request (HTTP {status_code}).") from exc
+            finally:
+                exc.close()
         except (socket.timeout, TimeoutError) as exc:
             raise ProviderTimeoutError(f"Gemini request timed out after {timeout}s.") from exc
         except urllib.error.URLError as exc:
@@ -184,5 +206,8 @@ class GeminiProvider(InferenceProvider):
         except OSError as exc:
             safe_msg = redact_secrets(str(exc), (self._api_key,))
             raise ProviderNetworkError(f"Network error contacting Gemini: {safe_msg}") from exc
+        finally:
+            if resp is not None and hasattr(resp, "close"):
+                resp.close()
 
         return self._parse_response(raw_body)

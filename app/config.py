@@ -133,7 +133,7 @@ class AppConfig:
     max_question_chars: int = MAX_QUESTION_CHARS
     max_context_chars: int = MAX_CONTEXT_CHARS
     gemini_api_key: str = field(default="", repr=False)
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = ""
     inference_timeout_seconds: int = DEFAULT_INFERENCE_TIMEOUT_SECONDS
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     max_provider_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES
@@ -194,7 +194,7 @@ class AppConfig:
             "yes",
         )
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        gemini_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        gemini_model = os.environ.get("GEMINI_MODEL", "").strip()
 
         return cls(
             data_dir=resolved_data_dir,
