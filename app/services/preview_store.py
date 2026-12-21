@@ -114,24 +114,28 @@ class PreviewStore:
         """
         now = time.time()
         with self._lock:
-            self._prune(now)
             if preview_id in self._consumed:
+                self._prune(now)
                 return None, 409, "This preview has already been used. Please generate a fresh preview."
 
             record = self._previews.get(preview_id)
             if record is None:
+                self._prune(now)
                 return None, 400, "Preview not found. Please preview the request before confirming."
 
             if record.expires_at <= now:
                 del self._previews[preview_id]
+                self._prune(now)
                 return None, 410, "Preview has expired. Please generate a fresh preview."
 
             if record.token_hash != session_token_hash:
+                self._prune(now)
                 return None, 403, "Preview belongs to a different session."
 
             # Mark as consumed atomically
             del self._previews[preview_id]
             self._consumed[preview_id] = now
+            self._prune(now)
             return record, 200, ""
 
     def get(self, preview_id: str) -> PreviewRecord | None:

@@ -383,6 +383,7 @@
           }
         }
         previewBody.textContent = lines.join("\n");
+        previewConfirm.dataset.previewId = p.preview_id || "";
         previewConfirm.dataset.requestId = makeRequestId();
         previewDialog.showModal();
       } catch (_err) {
@@ -393,18 +394,26 @@
     });
 
     previewCancel.addEventListener("click", () => {
+      previewConfirm.dataset.previewId = "";
       previewDialog.close();
     });
 
     previewConfirm.addEventListener("click", async () => {
       if (!pendingInference || inferInFlight) return;
+      const previewId = previewConfirm.dataset.previewId || "";
+      if (!previewId) {
+        showGlobalError("Preview has expired or is missing. Please preview again.");
+        previewDialog.close();
+        return;
+      }
       inferInFlight = true;
       previewConfirm.disabled = true;
       previewConfirm.textContent = "Generating...";
       showGlobalError("");
 
       const payload = {
-        ...pendingInference,
+        preview_id: previewId,
+        provider: pendingInference.provider,
         confirmed: true,
         request_id: previewConfirm.dataset.requestId || makeRequestId(),
       };

@@ -97,14 +97,24 @@ def test_full_functional_acceptance_workflow(app_config):
     assert "dock 47" in sdata["sources"][0]["excerpt"]
     chunk_ids = [s["chunk_id"] for s in sdata["sources"]]
 
-    # 9. Generate mocked answer with valid citation
-    ans_resp = client1.post(
-        "/api/inference/confirm",
+    # 9. Preview and generate mocked answer with valid citation
+    prev_resp = client1.post(
+        "/api/inference/preview",
         json={
             "conversation_id": conv_id,
             "question": "Which dock does Juniper use?",
             "provider": "mock",
             "chunk_ids": chunk_ids,
+        },
+        headers=hdr,
+    )
+    assert prev_resp.status_code == 200
+    preview_id = prev_resp.get_json()["preview"]["preview_id"]
+
+    ans_resp = client1.post(
+        "/api/inference/confirm",
+        json={
+            "preview_id": preview_id,
             "confirmed": True,
             "request_id": "accept-1",
         },
@@ -148,3 +158,168 @@ def test_full_functional_acceptance_workflow(app_config):
     assert client2.get("/api/documents").status_code == 401
     assert client2.get(f"/api/conversations/{conv_id}").status_code == 401
     assert client2.get("/").status_code == 302
+
+
+def test_preview_evidence_tampering_and_isolation(client):
+    from app.database import connect_db
+
+    csrf = login_client(client)
+    hdr = {"X-CSRF-Token": csrf}
+
+    doc_resp = client.post(
+        "/api/documents",
+        data={"file": (io.BytesIO(b"The Juniper release uses dock 47."), "juniper.txt")},
+        headers=hdr,
+        content_type="multipart/form-data",
+    )
+    assert doc_resp.status_code == 201
+    search = client.post("/api/search", json={"question": "Which dock?"}, headers=hdr).get_json()
+    conv_id = search["conversation"]["id"]
+    chunk_ids = [s["chunk_id"] for s in search["sources"]]
+
+    # Session isolation: claim with wrong token hash fails with 403
+    prev = client.post(
+        "/api/inference/preview",
+        json={"conversation_id": conv_id, "question": "Which dock?", "provider": "mock", "chunk_ids": chunk_ids},
+        headers=hdr,
+    ).get_json()["preview"]
+    store = client.application.extensions["preview_store"]
+    rec, status, _ = store.claim(prev["preview_id"], "different-session-hash")
+    assert rec is None
+    assert status == 403
+
+    # Expiration: create an already-expired preview record
+    expired = store.create(
+        token_hash="any-hash",
+        user_id=1,
+        conversation_id=conv_id,
+        provider="mock",
+        model="mock-v1",
+        is_external=False,
+        question="Expired?",
+        chunk_ids=tuple(chunk_ids),
+        document_ids=(doc_resp.get_json()["document"]["id"],),
+        source_labels=("S1",),
+        evidence_texts=("The Juniper release uses dock 47.",),
+        system_instruction="sys",
+        max_output_tokens=128,
+        ttl_seconds=-1.0,
+    )
+    rec2, status2, _ = store.claim(expired.preview_id, "any-hash")
+    assert rec2 is None
+    assert status2 == 410
+
+    # Evidence modified between preview and confirm fails with 409
+    db_path = client.application.config["APP_CONFIG"].db_path
+    conn = connect_db(db_path)
+    try:
+        conn.execute("UPDATE document_chunks SET content = ? WHERE id = ?", ("TAMPERED TEXT", chunk_ids[0]))
+        conn.commit()
+    finally:
+        conn.close()
+
+    conf = client.post(
+        "/api/inference/confirm",
+        json={"preview_id": prev["preview_id"], "confirmed": True, "request_id": "tamper-1"},
+        headers=hdr,
+    )
+    assert conf.status_code == 409
+    assert "changed" in conf.get_json()["error"].lower()
+
+
+def test_atomic_settings_and_strict_boolean_validation(client):
+    csrf = login_client(client)
+    hdr = {"X-CSRF-Token": csrf}
+
+    # Non-boolean external_inference_enabled must be rejected
+    bad_bool = client.post(
+        "/api/settings",
+        json={"external_inference_enabled": "true", "theme": "dark"},
+        headers=hdr,
+    )
+    assert bad_bool.status_code == 400
+
+    # Mixed payload with an invalid field must not partially apply valid fields
+    bad_mixed = client.post(
+        "/api/settings",
+        json={"external_inference_enabled": True, "top_k": 9999},
+        headers=hdr,
+    )
+    assert bad_mixed.status_code == 400
+    prefs = client.post("/api/settings", json={}, headers=hdr).get_json()["preferences"]
+    assert prefs["external_inference_enabled"] == "0"
+
+    # Valid boolean update succeeds atomically
+    ok = client.post(
+        "/api/settings",
+        json={"external_inference_enabled": True, "top_k": 3},
+        headers=hdr,
+    )
+    assert ok.status_code == 200
+    prefs_after = ok.get_json()["preferences"]
+    assert prefs_after["external_inference_enabled"] == "1"
+    assert prefs_after["top_k"] == "3"
+
+
+def test_unsupported_citation_detection_persists_warning(client):
+    from app.providers.base import InferenceProvider, InferenceResponse, ProviderStatus
+
+    class _HallucinatingCitationProvider(InferenceProvider):
+        name = "mock"
+        display_name = "Hallucinating Mock"
+        is_external = False
+
+        def status(self) -> ProviderStatus:
+            return ProviderStatus(
+                name="mock",
+                display_name="Hallucinating Mock",
+                is_external=False,
+                configured=True,
+                model="mock-hallucinate",
+                note="Test provider",
+            )
+
+        def generate(self, request) -> InferenceResponse:
+            return InferenceResponse(
+                text="Answer citing valid [S1] and fabricated [S99].",
+                provider="mock",
+                model="mock-hallucinate",
+                cited_labels=("S1", "S99"),
+            )
+
+    client.application.extensions["provider_registry"]._providers["mock"] = _HallucinatingCitationProvider()
+    csrf = login_client(client)
+    hdr = {"X-CSRF-Token": csrf}
+
+    client.post(
+        "/api/documents",
+        data={"file": (io.BytesIO(b"The Juniper release uses dock 47."), "juniper.txt")},
+        headers=hdr,
+        content_type="multipart/form-data",
+    )
+    search = client.post("/api/search", json={"question": "Which dock?"}, headers=hdr).get_json()
+    conv_id = search["conversation"]["id"]
+    chunk_ids = [s["chunk_id"] for s in search["sources"]]
+
+    prev_id = client.post(
+        "/api/inference/preview",
+        json={"conversation_id": conv_id, "question": "Which dock?", "provider": "mock", "chunk_ids": chunk_ids},
+        headers=hdr,
+    ).get_json()["preview"]["preview_id"]
+
+    ans = client.post(
+        "/api/inference/confirm",
+        json={"preview_id": prev_id, "confirmed": True, "request_id": "cite-warn-1"},
+        headers=hdr,
+    )
+    assert ans.status_code == 200
+    data = ans.get_json()
+    assert data["cited_labels"] == ["S1"]
+    assert data["unsupported_citations"] == ["S99"]
+    assert "citation_warning" in data
+    assert "[S99]" in data["citation_warning"]
+
+    # Warning persists in stored conversation history
+    conv = client.get(f"/api/conversations/{conv_id}").get_json()
+    assert "unsupported citation" in conv["messages"][-1]["content"].lower()
+

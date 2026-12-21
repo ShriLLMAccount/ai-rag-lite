@@ -73,10 +73,10 @@ def test_mock_provider_deterministic_citation():
     assert "not enough evidence" in empty_resp.text.lower()
 
 
-def test_gemini_request_construction_and_success(monkeypatch):
+def test_gemini_request_construction_and_success():
     captured = {}
 
-    def _fake_urlopen(req, timeout):
+    def _fake_transport(req, timeout):
         captured["url"] = req.full_url
         captured["headers"] = dict(req.header_items())
         captured["body"] = json.loads(req.data.decode("utf-8"))
@@ -88,9 +88,11 @@ def test_gemini_request_construction_and_success(monkeypatch):
         }
         return _FakeHTTPResponse(json.dumps(payload).encode("utf-8"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
-
-    provider = GeminiProvider(api_key="SYNTHETIC_KEY_123456", model="gemini-2.5-flash")
+    provider = GeminiProvider(
+        api_key="SYNTHETIC_KEY_123456",
+        model="gemini-2.5-flash",
+        transport=_fake_transport,
+    )
     resp = provider.generate(_sample_request())
 
     assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
@@ -103,55 +105,58 @@ def test_gemini_request_construction_and_success(monkeypatch):
     assert resp.cited_labels == ("S1",)
 
 
-def test_gemini_error_handling(monkeypatch):
+def test_gemini_error_handling():
     # Missing API key
     no_key = GeminiProvider(api_key="", model="gemini-2.5-flash")
     with pytest.raises(ProviderConfigError):
         no_key.generate(_sample_request())
-
-    provider = GeminiProvider(api_key="SYNTHETIC_KEY_123456", model="gemini-2.5-flash")
 
     def _http_err(code):
         def _raiser(*args, **kwargs):
             raise urllib.error.HTTPError("https://example.com", code, "err", {}, None)
         return _raiser
 
-    monkeypatch.setattr(urllib.request, "urlopen", _http_err(401))
-    with pytest.raises(ProviderAuthError):
-        provider.generate(_sample_request())
+    def _make_provider(transport):
+        return GeminiProvider(api_key="SYNTHETIC_KEY_123456", model="gemini-2.5-flash", transport=transport)
 
-    monkeypatch.setattr(urllib.request, "urlopen", _http_err(429))
+    with pytest.raises(ProviderAuthError):
+        _make_provider(_http_err(401)).generate(_sample_request())
+
     with pytest.raises(ProviderRateLimitError):
-        provider.generate(_sample_request())
+        _make_provider(_http_err(429)).generate(_sample_request())
 
     def _timeout(*args, **kwargs):
         raise socket.timeout("timed out")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _timeout)
     with pytest.raises(ProviderTimeoutError):
-        provider.generate(_sample_request())
+        _make_provider(_timeout).generate(_sample_request())
 
     def _net_err(*args, **kwargs):
         raise urllib.error.URLError("connection refused")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _net_err)
     with pytest.raises(ProviderNetworkError):
-        provider.generate(_sample_request())
+        _make_provider(_net_err).generate(_sample_request())
 
     # Malformed JSON
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _FakeHTTPResponse(b"{bad json"))
     with pytest.raises(ProviderResponseError):
-        provider.generate(_sample_request())
+        _make_provider(lambda *a, **k: _FakeHTTPResponse(b"{bad json")).generate(_sample_request())
 
     # Empty candidates
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _FakeHTTPResponse(b'{"candidates": []}'))
     with pytest.raises(ProviderResponseError):
-        provider.generate(_sample_request())
+        _make_provider(lambda *a, **k: _FakeHTTPResponse(b'{"candidates": []}')).generate(_sample_request())
 
     # Empty body
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _FakeHTTPResponse(b""))
     with pytest.raises(ProviderResponseError):
-        provider.generate(_sample_request())
+        _make_provider(lambda *a, **k: _FakeHTTPResponse(b"")).generate(_sample_request())
+
+
+def test_gemini_blocks_redirects():
+    from app.providers.gemini import _NoRedirectHandler
+
+    handler = _NoRedirectHandler()
+    req = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
+    with pytest.raises(ProviderResponseError, match="redirect"):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/steal")
 
 
 def test_external_inference_disabled_by_default_even_with_key(app_with_gemini_key):
@@ -162,7 +167,12 @@ def test_external_inference_disabled_by_default_even_with_key(app_with_gemini_ke
     conv_id = client.post("/api/conversations", json={}, headers=hdr).get_json()["conversation"]["id"]
     resp = client.post(
         "/api/inference/preview",
-        json={"question": "Hello?", "provider": "gemini", "chunk_ids": []},
+        json={
+            "question": "Hello?",
+            "conversation_id": conv_id,
+            "provider": "gemini",
+            "chunk_ids": [],
+        },
         headers=hdr,
     )
     assert resp.status_code == 403
@@ -204,14 +214,24 @@ def test_no_inference_without_confirmation_and_duplicate_blocked(client):
     conv_id = data["conversation"]["id"]
     chunk_ids = [s["chunk_id"] for s in data["sources"]]
 
-    # Unconfirmed call refused
-    unconf = client.post(
-        "/api/inference/confirm",
+    prev = client.post(
+        "/api/inference/preview",
         json={
             "question": "Which dock does Juniper use?",
             "conversation_id": conv_id,
             "provider": "mock",
             "chunk_ids": chunk_ids,
+        },
+        headers=hdr,
+    )
+    assert prev.status_code == 200
+    preview_id = prev.get_json()["preview"]["preview_id"]
+
+    # Unconfirmed call refused
+    unconf = client.post(
+        "/api/inference/confirm",
+        json={
+            "preview_id": preview_id,
             "confirmed": False,
             "request_id": "dup-test-1",
         },
@@ -219,14 +239,26 @@ def test_no_inference_without_confirmation_and_duplicate_blocked(client):
     )
     assert unconf.status_code == 400
 
-    # Confirmed call succeeds
-    ok = client.post(
+    # Confirm without preview_id refused
+    no_prev = client.post(
         "/api/inference/confirm",
         json={
             "question": "Which dock does Juniper use?",
             "conversation_id": conv_id,
             "provider": "mock",
             "chunk_ids": chunk_ids,
+            "confirmed": True,
+            "request_id": "dup-test-no-prev",
+        },
+        headers=hdr,
+    )
+    assert no_prev.status_code == 400
+
+    # Confirmed call succeeds
+    ok = client.post(
+        "/api/inference/confirm",
+        json={
+            "preview_id": preview_id,
             "confirmed": True,
             "request_id": "dup-test-1",
         },
@@ -235,14 +267,33 @@ def test_no_inference_without_confirmation_and_duplicate_blocked(client):
     assert ok.status_code == 200
     assert "[S1]" in ok.get_json()["content"]
 
-    # Duplicate submission blocked
-    dup = client.post(
+    # Reusing the same single-use preview is blocked
+    reuse = client.post(
         "/api/inference/confirm",
+        json={
+            "preview_id": preview_id,
+            "confirmed": True,
+            "request_id": "dup-test-2",
+        },
+        headers=hdr,
+    )
+    assert reuse.status_code == 409
+
+    # Duplicate request_id with a fresh preview is also blocked
+    prev2 = client.post(
+        "/api/inference/preview",
         json={
             "question": "Which dock does Juniper use?",
             "conversation_id": conv_id,
             "provider": "mock",
             "chunk_ids": chunk_ids,
+        },
+        headers=hdr,
+    ).get_json()["preview"]["preview_id"]
+    dup = client.post(
+        "/api/inference/confirm",
+        json={
+            "preview_id": prev2,
             "confirmed": True,
             "request_id": "dup-test-1",
         },
@@ -270,29 +321,44 @@ def test_deleted_sources_never_transmitted(client):
     conv_id = search_resp["conversation"]["id"]
     chunk_ids = [s["chunk_id"] for s in search_resp["sources"]]
 
-    # Delete the source before confirmation
-    assert client.delete(f"/api/documents/{doc_id}", headers=hdr).status_code == 200
-
-    # Preview drops deleted source
-    prev = client.post(
+    # Create preview BEFORE deleting the source
+    prev_resp = client.post(
         "/api/inference/preview",
-        json={"question": "Which dock?", "provider": "mock", "chunk_ids": chunk_ids},
-        headers=hdr,
-    ).get_json()["preview"]
-    assert prev["excerpts"] == []
-    assert prev["dropped_sources"] == len(chunk_ids)
-
-    # Confirm refuses when all selected sources were deleted
-    conf = client.post(
-        "/api/inference/confirm",
         json={
             "question": "Which dock?",
             "conversation_id": conv_id,
             "provider": "mock",
             "chunk_ids": chunk_ids,
+        },
+        headers=hdr,
+    )
+    assert prev_resp.status_code == 200
+    preview_id = prev_resp.get_json()["preview"]["preview_id"]
+
+    # Delete the source between preview and confirmation
+    assert client.delete(f"/api/documents/{doc_id}", headers=hdr).status_code == 200
+
+    # Confirm refuses because the previewed source was deleted
+    conf = client.post(
+        "/api/inference/confirm",
+        json={
+            "preview_id": preview_id,
             "confirmed": True,
             "request_id": "deleted-src-test",
         },
         headers=hdr,
     )
     assert conf.status_code == 409
+
+    # Fresh preview also rejects deleted chunk IDs
+    prev_after = client.post(
+        "/api/inference/preview",
+        json={
+            "question": "Which dock?",
+            "conversation_id": conv_id,
+            "provider": "mock",
+            "chunk_ids": chunk_ids,
+        },
+        headers=hdr,
+    )
+    assert prev_after.status_code == 400

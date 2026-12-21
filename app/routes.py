@@ -53,7 +53,7 @@ from app.services.documents import (
     list_documents,
 )
 from app.services.preview_store import PreviewRecord, PreviewStore
-from app.services.retrieval import RetrievedChunk, retrieve_chunks
+from app.services.retrieval import RetrievedChunk, retrieve_chunks, revalidate_chunks
 
 main_bp = Blueprint("main", __name__)
 _CITATION_RE = re.compile(r"\[(S\d+)\]")
@@ -565,29 +565,47 @@ def api_inference_preview():
 @login_required
 @csrf_required
 def api_inference_confirm():
-    """Execute a user-confirmed inference request after revalidating sources."""
+    """Execute a user-confirmed inference request bound to a single-use preview."""
     conn: sqlite3.Connection = g.db
     session = g.session
     cfg = current_app.config["APP_CONFIG"]
     registry = current_app.extensions["provider_registry"]
+    preview_store: PreviewStore = current_app.extensions["preview_store"]
     prefs = get_all_preferences(conn)
     data = _get_json_body()
 
     if data.get("confirmed") is not True:
         return jsonify({"error": "Explicit confirmation is required before running inference."}), 400
 
-    question = str(data.get("question") or "").strip()
-    if not question:
-        return jsonify({"error": "Question is required."}), 400
-    if len(question) > cfg.max_question_chars:
-        return jsonify({"error": f"Question exceeds the maximum length of {cfg.max_question_chars} characters."}), 400
+    # Enforce external-inference policy even before checking preview_id when an external provider is specified.
+    requested_provider_name = str(data.get("provider") or "").strip()
+    if requested_provider_name:
+        req_provider = registry.get(requested_provider_name)
+        if req_provider is not None and req_provider.status().is_external:
+            if prefs.get("external_inference_enabled") != "1":
+                return jsonify({
+                    "error": (
+                        "External inference is currently disabled. "
+                        "Enable it in Settings before sending requests to an external provider."
+                    )
+                }), 403
 
-    conv_id = _parse_int_opt(data.get("conversation_id"))
-    if conv_id is None or get_conversation(conn, session.user_id, conv_id) is None:
+    preview_id = str(data.get("preview_id") or "").strip()
+    if not preview_id:
+        return jsonify({"error": "Preview ID is required. Preview the request before confirming."}), 400
+
+    record, claim_status, claim_error = preview_store.claim(preview_id, session.token_hash)
+    if record is None:
+        return jsonify({"error": claim_error}), claim_status
+
+    if record.user_id != session.user_id:
+        return jsonify({"error": "Preview belongs to a different user."}), 403
+
+    conv_id = record.conversation_id
+    if get_conversation(conn, session.user_id, conv_id) is None:
         return jsonify({"error": "Conversation not found."}), 404
 
-    provider_name = str(data.get("provider") or prefs.get("provider") or "mock").strip()
-    provider = registry.get(provider_name)
+    provider = registry.get(record.provider)
     if provider is None:
         return jsonify({"error": "Selected provider is not recognized."}), 400
 
@@ -611,19 +629,52 @@ def api_inference_confirm():
             if request_id in recent_ids:
                 return jsonify({"error": "Duplicate submission ignored."}), 409
 
-    raw_chunk_ids = data.get("chunk_ids")
-    chunk_ids = raw_chunk_ids if isinstance(raw_chunk_ids, list) else []
-    revalidated = revalidate_chunks(conn, chunk_ids, max_chunks=cfg.max_top_k)
+    # Revalidate every previewed chunk and verify exact content & document identity.
+    chunk_ids = list(record.chunk_ids)
+    if not chunk_ids:
+        return jsonify({"error": "No supporting evidence provided. Generation requires valid source excerpts."}), 400
 
-    # If the user explicitly selected sources and ALL of them were deleted, refuse silently sending empty.
-    if chunk_ids and not revalidated:
+    placeholders = ",".join("?" for _ in chunk_ids)
+    rows = conn.execute(
+        f"""
+        SELECT dc.id AS chunk_id, dc.document_id AS document_id,
+               d.title AS document_title, dc.chunk_index AS chunk_index,
+               dc.content AS content
+        FROM document_chunks dc
+        JOIN documents d ON d.id = dc.document_id
+        WHERE dc.id IN ({placeholders})
+        """,
+        tuple(chunk_ids),
+    ).fetchall()
+    found_by_id = {int(r["chunk_id"]): r for r in rows}
+
+    if len(found_by_id) != len(chunk_ids):
         return jsonify({
-            "error": "All selected source excerpts have been deleted. Run a fresh search before generating an answer."
+            "error": "One or more previewed source excerpts have been deleted. Run a fresh search and preview before generating an answer."
         }), 409
+
+    revalidated: list[RetrievedChunk] = []
+    for idx, cid in enumerate(chunk_ids):
+        r = found_by_id[cid]
+        if int(r["document_id"]) != record.document_ids[idx] or str(r["content"]) != record.evidence_texts[idx]:
+            return jsonify({
+                "error": "One or more previewed source excerpts have changed since preview. Generate a fresh preview before confirming."
+            }), 409
+        revalidated.append(
+            RetrievedChunk(
+                source_label=record.source_labels[idx],
+                document_id=int(r["document_id"]),
+                document_title=str(r["document_title"]),
+                chunk_id=int(r["chunk_id"]),
+                chunk_index=int(r["chunk_index"]),
+                excerpt=str(r["content"]),
+                rank_score=0.0,
+            )
+        )
 
     try:
         context = build_rag_context(
-            question,
+            record.question,
             revalidated,
             max_question_chars=cfg.max_question_chars,
             max_context_chars=cfg.max_context_chars,
@@ -632,8 +683,7 @@ def api_inference_confirm():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    max_tokens = _parse_int_opt(prefs.get("max_output_tokens"), cfg.max_output_tokens) or cfg.max_output_tokens
-    max_tokens = max(32, min(max_tokens, MAX_ALLOWED_OUTPUT_TOKENS))
+    max_tokens = max(32, min(int(record.max_output_tokens), MAX_ALLOWED_OUTPUT_TOKENS))
 
     inf_lock = current_app.extensions["inference_lock"]
     if not inf_lock.acquire(blocking=False):
@@ -671,27 +721,41 @@ def api_inference_confirm():
     finally:
         inf_lock.release()
 
+    allowed_labels = set(record.source_labels)
+    raw_cited = tuple(dict.fromkeys(_CITATION_RE.findall(response.text)))
+    unsupported_citations = [lbl for lbl in raw_cited if lbl not in allowed_labels]
+    answer_text = response.text
+    citation_warning = ""
+    if unsupported_citations:
+        joined = ", ".join(f"[{lbl}]" for lbl in unsupported_citations)
+        citation_warning = f"Warning: This response contains unsupported citation label(s): {joined}."
+        answer_text = f"{answer_text}\n\n[{citation_warning}]"
+
     msg_id = add_message(
         conn,
         user_id=session.user_id,
         conversation_id=conv_id,
         role="assistant",
         mode="ai_answer",
-        content=response.text,
+        content=answer_text,
         provider=response.provider,
         model=response.model,
         sources=revalidated,
     )
 
-    return jsonify({
+    payload: dict = {
         "message_id": msg_id,
         "mode": "ai_answer",
-        "content": response.text,
+        "content": answer_text,
         "provider": response.provider,
         "model": response.model,
-        "cited_labels": list(response.cited_labels),
+        "cited_labels": [lbl for lbl in raw_cited if lbl in allowed_labels],
+        "unsupported_citations": unsupported_citations,
         "sources": [_serialize_chunk(c) for c in revalidated],
-    })
+    }
+    if citation_warning:
+        payload["citation_warning"] = citation_warning
+    return jsonify(payload)
 
 
 @main_bp.route("/api/settings", methods=["POST"])

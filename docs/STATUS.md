@@ -1,7 +1,7 @@
 # ai-rag-lite Development Status
 
-**Milestone:** Phase 1 — Functional MVP  
-**Last Updated:** 2026-12-20  
+**Milestone:** Phase 1 — Functional MVP + Batch 1 Remediation  
+**Last Updated:** 2026-12-21  
 **Target Completion:** 2026-12-22
 
 ## Completed
@@ -14,10 +14,20 @@
 - Document upload validation (`.txt`/`.md`, UTF-8, 1 MiB cap, binary/empty checks) and atomic deletion with FTS5 cleanup.
 - Safe FTS5 + BM25 retrieval with deterministic tie-breaking and optional document scope.
 - Bounded RAG context builder (no filenames/paths/history sent) with prompt-injection hardening.
-- Extensible provider registry with `mock` and `gemini` (HTTPS, header key, timeouts, bounded read, error handling).
-- Browser UI (Jinja2 + CSS light/dark theme + minimal vanilla JS, preview-and-confirm modal, duplicate-submit guard).
+- Extensible provider registry with `mock` and `gemini` (HTTPS, header key, timeouts, bounded read, redirect rejection, error handling).
+- Browser UI (Jinja2 + CSS light/dark theme + minimal vanilla JS, preview-and-confirm modal bound to single-use `preview_id`, duplicate-submit guard).
+- Batch 1 privacy/inference/security remediation verified:
+  - Server-side single-use, expiring, session-bound `PreviewStore` wired end-to-end between `/api/inference/preview` and `/api/inference/confirm`.
+  - Exact evidence and document identity revalidation at confirm time (rejects missing, deleted, or modified chunks with `409`).
+  - Frontend passes `preview_id` and clears it on cancel/close.
+  - External inference policy enforced (`403`) even before preview claiming.
+  - Duplicate `request_id`, reused `preview_id`, and concurrent inference prevented (`409`).
+  - Atomic settings updates (`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`) with strict JSON boolean/int validation.
+  - Gemini provider hardened with `_NoRedirectHandler` blocking HTTP redirects and dependency-injectable `transport`.
+  - Unsupported citation label detection with persistent warning appended to saved assistant messages.
 - CLI scripts: `scripts/init_owner.py`, `scripts/benchmark.py`.
-- 31 automated tests passing (including 15-step functional acceptance workflow and network blocker).
+- 35 automated tests passing offline under strict socket blocking.
+- Synthetic benchmark verified under 512 MB budget (`peak_rss_bytes` ~56.9 MB).
 - Public documentation: `README.md`, `docs/ARCHITECTURE_AND_SECURITY.md`, `.env.example`, `.gitignore`.
 
 ## Not Yet Verified / Deferred
