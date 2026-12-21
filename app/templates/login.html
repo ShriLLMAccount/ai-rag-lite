@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Sign in — {{ app_name }}{% endblock %}
+{% block body %}
+<main class="auth-page">
+  <section class="auth-card" aria-labelledby="login-heading">
+    <h1 id="login-heading">{{ app_name }}</h1>
+    <p class="muted">Lightweight local RAG assistant</p>
+
+    {% if not has_owner %}
+      <div class="alert alert-warning" role="alert">
+        No owner account exists yet. Initialize one from the command line:
+        <pre class="inline-cmd">python scripts/init_owner.py</pre>
+      </div>
+    {% endif %}
+
+    {% if error %}
+      <div class="alert alert-error" role="alert">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="{{ url_for('main.login') }}" class="stack-form">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" required autofocus {% if not has_owner %}disabled{% endif %}>
+
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required {% if not has_owner %}disabled{% endif %}>
+
+      <button type="submit" class="btn btn-primary" {% if not has_owner %}disabled{% endif %}>Sign in</button>
+    </form>
+
+    <p class="auth-footnote muted">Local-only access &middot; No public registration</p>
+  </section>
+</main>
+{% endblock %}

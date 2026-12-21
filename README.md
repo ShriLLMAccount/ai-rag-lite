@@ -1,1 +1,166 @@
 # ai-rag-lite
+
+A lightweight, self-hosted Retrieval-Augmented Generation (RAG) web application designed for older, resource-constrained computers.
+
+- **Offline-first**: Upload `.txt` and `.md` documents, search with SQLite FTS5 + BM25, and inspect source excerpts with zero external API calls.
+- **Privacy-by-default**: External AI inference is disabled by default even if an API key is configured. Every inference request shows an exact preview of the question and excerpts before you confirm transmission.
+- **Minimal stack**: Python 3.11+, Flask, Jinja2, Waitress, SQLite FTS5, and minimal vanilla JavaScript. No Node.js build step, no vector database, no PyTorch/GPU, no Docker required.
+
+## Features (Phase 1 — Functional MVP)
+
+- Single-user authentication with salted `scrypt` password hashing, server-side expiring sessions, CSRF protection, `HttpOnly`/`SameSite=Lax` cookies, login throttling, and trusted host validation.
+- Persistent SQLite storage for conversations, messages, documents, ordered chunks, FTS5 search index, source citations, and non-sensitive preferences.
+- Transactional document upload (`.txt`, `.md`, UTF-8, up to 1 MiB) and atomic deletion removing chunks and FTS5 entries together.
+- Deterministic overlapping chunking (~1,200 chars, ~150 overlap) and safe FTS5 BM25 retrieval with optional document-specific filtering.
+- Extensible provider registry with:
+  - `mock`: deterministic offline responder for testing and local verification.
+  - `gemini`: Google Gemini Developer API provider over HTTPS (`x-goog-api-key` header, timeouts, bounded responses, structured error handling). *(Verified via mocked HTTP tests only; not live-tested with real API credits.)*
+- Responsive browser UI with light/dark theme toggle, offline search vs. AI answer distinction, preview-and-confirm modal, and no external CDN dependencies.
+
+## Architecture
+
+```
+run.py                      Waitress WSGI entrypoint (binds 127.0.0.1:8080)
+app/
+  __init__.py               Flask app factory, security headers, DB lifecycle
+  config.py                 Environment config, private data dir, secret key mgmt
+  database.py               SQLite + FTS5 probe, versioned schema v1, preferences
+  auth.py                   scrypt hashing, sessions, CSRF, throttling, host check
+  routes.py                 HTML pages and JSON API routes
+  services/
+    chunking.py             Deterministic overlapping text chunker
+    documents.py            Upload validation, transactional ingest/delete
+    retrieval.py            Safe FTS5 + BM25 search & source revalidation
+    context_builder.py      Bounded prompt & preview builder (no filenames/paths)
+    conversations.py        Persistent chats, messages, and source references
+  providers/
+    base.py                 InferenceProvider interface & error hierarchy
+    mock.py                 Deterministic offline mock provider
+    gemini.py               Gemini Developer API HTTPS provider
+    registry.py             Provider registry & safe status metadata
+  templates/                Jinja2 HTML5 templates (base, login, index, settings)
+  static/css/style.css      Lightweight stylesheet with light & dark themes
+  static/js/app.js          Minimal vanilla JS (no build step, safe DOM APIs)
+scripts/
+  init_owner.py             CLI owner account initialization / password reset
+  benchmark.py              Repeatable RSS/latency benchmark on synthetic data
+tests/                      pytest suite (external network blocked)
+docs/
+  STATUS.md                 Phase 1 milestone status for session handoff
+  ARCHITECTURE_AND_SECURITY.md
+```
+
+## System Requirements
+
+- Python 3.11 or newer compiled with SQLite FTS5 (`ENABLE_FTS5`).
+- Linux (primary target) or Windows (development compatibility).
+- No GPU, AVX/AVX2, Docker, or Node.js required.
+
+## Installation
+
+### Linux
+
+```bash
+git clone https://github.com/ShriLLMAccount/ai-rag-lite.git
+cd ai-rag-lite
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+```
+
+### Windows (PowerShell)
+
+```powershell
+git clone https://github.com/ShriLLMAccount/ai-rag-lite.git
+cd ai-rag-lite
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+```
+
+For runtime-only installs, use `requirements.txt` (`Flask`, `waitress`).
+
+## Owner Account Initialization
+
+There are no default passwords and no public registration. Initialize the single owner account from the command line (password entry is hidden):
+
+```bash
+python scripts/init_owner.py
+```
+
+To reset credentials (which also invalidates active sessions):
+
+```bash
+python scripts/init_owner.py --reset
+```
+
+## Startup and Shutdown
+
+Start the local server:
+
+```bash
+python run.py
+```
+
+By default it binds strictly to `http://127.0.0.1:8080` with debug mode and auto-reload disabled. Stop it cleanly with `Ctrl+C`.
+
+## Offline Usage
+
+1. Sign in at `http://127.0.0.1:8080`.
+2. Upload one or more UTF-8 `.txt` or `.md` files (max 1 MiB each).
+3. Ask a question to run local SQLite FTS5 + BM25 retrieval and inspect source excerpts.
+4. Optionally click **Preview & Generate AI Answer** using the built-in `mock` provider to test the citation workflow offline.
+
+## Optional Gemini Configuration
+
+Copy `.env.example` to `.env` (gitignored) or export variables in your shell:
+
+```bash
+export GEMINI_API_KEY="your-key-here"
+export GEMINI_MODEL="gemini-2.5-flash"
+```
+
+1. Start `python run.py`.
+2. Open **Settings**, select **Google Gemini API**, and check **Allow external AI inference**.
+3. Even when enabled, **every** external request shows an exact preview of the question and excerpts and waits for explicit confirmation.
+
+> **Privacy warning:** Only send public or synthetic data to free external inference services.
+
+## Data Storage Locations
+
+Runtime data is stored **outside** the Git repository by default:
+
+- **Linux**: `$XDG_DATA_HOME/ai-rag-lite` or `~/.local/share/ai-rag-lite`
+- **Windows**: `%LOCALAPPDATA%\ai-rag-lite`
+- **Override**: set `AI_RAG_LITE_DATA_DIR=/path/to/private/dir`
+
+This directory contains `ai_rag_lite.sqlite3` (and WAL sidecar files) plus the auto-generated `secret_key` (mode `0600` on POSIX).
+
+## Testing & Benchmarking
+
+Run the automated test suite (blocks all unexpected external network calls):
+
+```bash
+.venv/bin/pytest -v
+```
+
+Run the repeatable performance benchmark (uses a temporary database, 20 synthetic ~50 KiB docs, 30 queries, and mocked inference):
+
+```bash
+.venv/bin/python scripts/benchmark.py
+```
+
+## Security Considerations & Limitations
+
+See [docs/ARCHITECTURE_AND_SECURITY.md](docs/ARCHITECTURE_AND_SECURITY.md) for the full storage security model.
+
+- **No encryption at rest**: SQLite database files are stored as plaintext protected by OS file permissions (`0700` dir / `0600` files on POSIX). Use full-disk encryption if storing sensitive data.
+- **Local-only design**: Intended strictly for `127.0.0.1`. Do not expose directly to a LAN or public internet without TLS and a hardened reverse proxy.
+- **Untrusted content**: Uploaded documents and model outputs are escaped in HTML/DOM and framed with prompt-injection-resistant system instructions.
+- **No automatic fallback**: If an external provider fails, the app reports the error instead of silently switching providers.
+
+## Roadmap (Future Phases)
+
+- Additional providers: Google Colab notebook inference, OpenRouter, OpenAI-compatible endpoints, optional local inference
+- Optional semantic embeddings and hybrid search (behind `RetrievalBackend` protocol)
+- Additional document formats (PDF, DOCX) and optional Docker packaging

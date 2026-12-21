@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}Settings — {{ app_name }}{% endblock %}
+{% block body %}
+<div class="settings-page">
+  <header class="settings-header">
+    <div>
+      <h1>Settings</h1>
+      <p class="muted">{{ app_name }} v{{ app_version }}</p>
+    </div>
+    <a href="{{ url_for('main.index') }}" class="btn btn-secondary">Back to workspace</a>
+  </header>
+
+  <div id="settings-status" class="status-msg" role="status" aria-live="polite"></div>
+
+  <div class="alert alert-warning">
+    <strong>Privacy notice:</strong> External inference services (including free tiers) should only receive public or synthetic data.
+    Even when enabled, every external request shows an exact preview and requires explicit confirmation.
+    API keys are configured only via server environment variables — never stored in the database or browser.
+  </div>
+
+  <form id="settings-form" class="card stack-form">
+    <h2>Inference &amp; Retrieval</h2>
+
+    <label for="provider-select">Inference provider</label>
+    <select id="provider-select" name="provider">
+      {% for st in provider_statuses %}
+        <option value="{{ st.name }}" {% if prefs.get('provider') == st.name %}selected{% endif %}>
+          {{ st.display_name }} ({{ st.model }}) — {% if st.configured %}Ready{% else %}Not configured{% endif %}
+        </option>
+      {% endfor %}
+    </select>
+
+    <label class="checkbox-row">
+      <input type="checkbox" id="external-enabled" name="external_inference_enabled" {% if prefs.get('external_inference_enabled') == '1' %}checked{% endif %}>
+      <span>Allow external AI inference (still requires per-request preview &amp; confirmation)</span>
+    </label>
+
+    <label for="top-k-input">Retrieved chunks per search (top-k, max {{ max_top_k }})</label>
+    <input type="number" id="top-k-input" name="top_k" min="1" max="{{ max_top_k }}" value="{{ prefs.get('top_k', '4') }}">
+
+    <label for="max-tokens-input">Max model output tokens (32–{{ max_allowed_output_tokens }})</label>
+    <input type="number" id="max-tokens-input" name="max_output_tokens" min="32" max="{{ max_allowed_output_tokens }}" value="{{ prefs.get('max_output_tokens', '512') }}">
+
+    <label for="theme-select">Theme</label>
+    <select id="theme-select" name="theme">
+      <option value="light" {% if prefs.get('theme', 'light') == 'light' %}selected{% endif %}>Light</option>
+      <option value="dark" {% if prefs.get('theme') == 'dark' %}selected{% endif %}>Dark</option>
+    </select>
+
+    <button type="submit" id="save-settings-btn" class="btn btn-primary">Save settings</button>
+  </form>
+
+  <section class="card">
+    <h2>Provider status</h2>
+    <ul class="status-list">
+      {% for st in provider_statuses %}
+        <li>
+          <strong>{{ st.display_name }}</strong>
+          <span class="mode-tag {% if st.configured %}tag-offline{% else %}tag-error{% endif %}">
+            {% if st.configured %}Configured{% else %}Unavailable{% endif %}
+          </span>
+          <div class="muted small">Model: <code>{{ st.model }}</code> &middot; {{ st.note }}</div>
+        </li>
+      {% endfor %}
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Application limits &amp; storage</h2>
+    <dl class="info-grid">
+      <dt>Data directory</dt><dd><code>{{ data_dir_configured }}</code></dd>
+      <dt>Chunk size / overlap</dt><dd>{{ chunk_size }} / {{ chunk_overlap }} characters</dd>
+      <dt>Max upload size</dt><dd>{{ max_upload_kib }} KiB (.txt, .md, UTF-8)</dd>
+      <dt>Max question length</dt><dd>{{ max_question_chars }} characters</dd>
+      <dt>Max evidence sent</dt><dd>{{ max_context_chars }} characters</dd>
+    </dl>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+{% endblock %}

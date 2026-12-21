@@ -1,0 +1,3 @@
+# Core runtime dependencies (minimal, pure-Python, no native ML stacks)
+Flask>=3.0,<4.0
+waitress>=3.0,<4.0

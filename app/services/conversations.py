@@ -1,0 +1,258 @@
+"""Persistent conversation, message, and source reference service."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+
+from app.database import utc_now_iso
+from app.services.retrieval import RetrievedChunk
+
+
+@dataclass(frozen=True)
+class ConversationSummary:
+    id: int
+    title: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class MessageSourceRecord:
+    source_label: str
+    document_id: int | None
+    chunk_id: int | None
+    document_title: str
+    chunk_index: int
+    excerpt: str
+    rank_score: float | None
+
+
+@dataclass(frozen=True)
+class MessageRecord:
+    id: int
+    conversation_id: int
+    role: str
+    mode: str
+    content: str
+    provider: str | None
+    model: str | None
+    created_at: str
+    sources: tuple[MessageSourceRecord, ...]
+
+
+def create_conversation(conn: sqlite3.Connection, user_id: int, title: str = "New conversation") -> ConversationSummary:
+    cleaned = title.strip()[:120] or "New conversation"
+    now = utc_now_iso()
+    cursor = conn.execute(
+        "INSERT INTO conversations(user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        (user_id, cleaned, now, now),
+    )
+    return ConversationSummary(id=int(cursor.lastrowid), title=cleaned, created_at=now, updated_at=now)
+
+
+def list_conversations(
+    conn: sqlite3.Connection,
+    user_id: int,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[ConversationSummary]:
+    bounded_limit = max(1, min(limit, 200))
+    bounded_offset = max(0, offset)
+    rows = conn.execute(
+        """
+        SELECT id, title, created_at, updated_at
+        FROM conversations
+        WHERE user_id = ?
+        ORDER BY updated_at DESC, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (user_id, bounded_limit, bounded_offset),
+    ).fetchall()
+    return [
+        ConversationSummary(
+            id=int(row["id"]),
+            title=str(row["title"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+        for row in rows
+    ]
+
+
+def get_conversation(conn: sqlite3.Connection, user_id: int, conversation_id: int) -> ConversationSummary | None:
+    row = conn.execute(
+        """
+        SELECT id, title, created_at, updated_at
+        FROM conversations
+        WHERE id = ? AND user_id = ?
+        """,
+        (conversation_id, user_id),
+    ).fetchone()
+    if not row:
+        return None
+    return ConversationSummary(
+        id=int(row["id"]),
+        title=str(row["title"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def delete_conversation(conn: sqlite3.Connection, user_id: int, conversation_id: int) -> bool:
+    cursor = conn.execute(
+        "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+        (conversation_id, user_id),
+    )
+    return cursor.rowcount > 0
+
+
+def maybe_update_title_from_question(
+    conn: sqlite3.Connection,
+    user_id: int,
+    conversation_id: int,
+    question: str,
+) -> None:
+    row = conn.execute(
+        "SELECT title FROM conversations WHERE id = ? AND user_id = ?",
+        (conversation_id, user_id),
+    ).fetchone()
+    if not row:
+        return
+    if str(row["title"]) == "New conversation":
+        new_title = question.strip().replace("\n", " ")[:60]
+        if new_title:
+            conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (new_title, utc_now_iso(), conversation_id, user_id),
+            )
+
+
+def add_message(
+    conn: sqlite3.Connection,
+    *,
+    user_id: int,
+    conversation_id: int,
+    role: str,
+    mode: str,
+    content: str,
+    provider: str | None = None,
+    model: str | None = None,
+    sources: list[RetrievedChunk] | None = None,
+) -> int:
+    conv = get_conversation(conn, user_id, conversation_id)
+    if conv is None:
+        raise ValueError("Conversation not found.")
+    now = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = conn.execute(
+            """
+            INSERT INTO messages(conversation_id, role, mode, content, provider, model, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (conversation_id, role, mode, content, provider, model, now),
+        )
+        message_id = int(cursor.lastrowid)
+        if sources:
+            for src in sources:
+                conn.execute(
+                    """
+                    INSERT INTO message_sources(
+                        message_id, document_id, chunk_id, source_label,
+                        document_title, chunk_index, excerpt, rank_score
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        message_id,
+                        src.document_id,
+                        src.chunk_id,
+                        src.source_label,
+                        src.document_title,
+                        src.chunk_index,
+                        src.excerpt,
+                        src.rank_score,
+                    ),
+                )
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?",
+            (now, conversation_id, user_id),
+        )
+        conn.execute("COMMIT")
+        return message_id
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+
+
+def get_messages(
+    conn: sqlite3.Connection,
+    user_id: int,
+    conversation_id: int,
+    *,
+    limit: int = 200,
+) -> list[MessageRecord]:
+    conv = get_conversation(conn, user_id, conversation_id)
+    if conv is None:
+        return []
+    bounded_limit = max(1, min(limit, 500))
+    msg_rows = conn.execute(
+        """
+        SELECT id, conversation_id, role, mode, content, provider, model, created_at
+        FROM messages
+        WHERE conversation_id = ?
+        ORDER BY id ASC
+        LIMIT ?
+        """,
+        (conversation_id, bounded_limit),
+    ).fetchall()
+    if not msg_rows:
+        return []
+
+    msg_ids = [int(row["id"]) for row in msg_rows]
+    placeholders = ",".join("?" for _ in msg_ids)
+    src_rows = conn.execute(
+        f"""
+        SELECT message_id, source_label, document_id, chunk_id,
+               document_title, chunk_index, excerpt, rank_score
+        FROM message_sources
+        WHERE message_id IN ({placeholders})
+        ORDER BY id ASC
+        """,
+        tuple(msg_ids),
+    ).fetchall()
+
+    sources_by_msg: dict[int, list[MessageSourceRecord]] = {}
+    for row in src_rows:
+        mid = int(row["message_id"])
+        sources_by_msg.setdefault(mid, []).append(
+            MessageSourceRecord(
+                source_label=str(row["source_label"]),
+                document_id=int(row["document_id"]) if row["document_id"] is not None else None,
+                chunk_id=int(row["chunk_id"]) if row["chunk_id"] is not None else None,
+                document_title=str(row["document_title"]),
+                chunk_index=int(row["chunk_index"]),
+                excerpt=str(row["excerpt"]),
+                rank_score=float(row["rank_score"]) if row["rank_score"] is not None else None,
+            )
+        )
+
+    return [
+        MessageRecord(
+            id=int(row["id"]),
+            conversation_id=int(row["conversation_id"]),
+            role=str(row["role"]),
+            mode=str(row["mode"]),
+            content=str(row["content"]),
+            provider=str(row["provider"]) if row["provider"] is not None else None,
+            model=str(row["model"]) if row["model"] is not None else None,
+            created_at=str(row["created_at"]),
+            sources=tuple(sources_by_msg.get(int(row["id"]), [])),
+        )
+        for row in msg_rows
+    ]
