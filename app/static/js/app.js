@@ -126,7 +126,6 @@
   let activeConvId = messagesContainer.dataset.convId ? Number(messagesContainer.dataset.convId) : null;
   const activeProvider = messagesContainer.dataset.provider || "mock";
   let pendingInference = null;
-  let displayedPreview = null;
   let activePreviewController = null;
   let activePreviewRequestId = 0;
   let stateEpoch = 0;
@@ -141,7 +140,8 @@
       activePreviewController = null;
     }
     pendingInference = null;
-    displayedPreview = null;
+    if (previewBtn) previewBtn.disabled = true;
+    if (previewConfirm) previewConfirm.dataset.previewId = "";
     const bar = document.getElementById("pending-action-bar");
     if (bar) bar.classList.add("hidden");
     const dialog = document.getElementById("preview-dialog");
@@ -287,6 +287,7 @@
 
       invalidatePendingPreview();
       showGlobalError("");
+      const searchEpoch = stateEpoch;
       searchInFlight = true;
       sendBtn.disabled = true;
       sendBtn.textContent = "Searching...";
@@ -304,6 +305,7 @@
           body: JSON.stringify(payload),
         });
         const data = await resp.json();
+        if (searchEpoch !== stateEpoch) return;
         if (!resp.ok) {
           showGlobalError(data.error || "Search failed.");
           return;
@@ -343,7 +345,7 @@
           pendingBar.classList.remove("hidden");
         }
       } catch (_err) {
-        showGlobalError("Network error during offline search.");
+        if (searchEpoch === stateEpoch) showGlobalError("Network error during offline search.");
       } finally {
         searchInFlight = false;
         sendBtn.disabled = false;
@@ -378,8 +380,8 @@
           signal: activePreviewController.signal,
           body: JSON.stringify(pendingInference),
         });
-        if (activePreviewRequestId !== reqId) return;
         const data = await resp.json();
+        if (activePreviewRequestId !== reqId) return;
         if (!resp.ok) {
           showGlobalError(data.error || "Cannot preview inference request.");
           return;
@@ -406,7 +408,7 @@
         previewConfirm.dataset.requestId = makeRequestId();
         previewDialog.showModal();
       } catch (err) {
-        if (err && err.name === "AbortError") return;
+        if (activePreviewRequestId !== reqId || (err && err.name === "AbortError")) return;
         showGlobalError("Network error while building preview.");
       } finally {
         if (activePreviewRequestId === reqId) {
@@ -438,7 +440,6 @@
         return;
       }
       const reqEpoch = ++stateEpoch;
-      const reqConvId = activeConvId;
       inferInFlight = true;
       previewConfirm.disabled = true;
       previewConfirm.textContent = "Generating...";
@@ -459,43 +460,33 @@
           body: JSON.stringify(payload),
         });
         const data = await resp.json();
-        if (previewDialog.open) {
-          previewDialog.close();
-        }
+        if (stateEpoch !== reqEpoch) return;
+        previewDialog.close();
+        previewConfirm.dataset.previewId = "";
         if (!resp.ok) {
-          if (stateEpoch === reqEpoch || activeConvId === reqConvId) {
-            showGlobalError(data.error || "Inference request failed.");
-          }
-          if (activeConvId === reqConvId) {
-            appendMessage(messagesContainer, {
-              role: "assistant",
-              mode: "error",
-              content: data.error || "Inference request failed.",
-            });
-          }
-          return;
-        }
-        if (activeConvId === reqConvId) {
+          showGlobalError(data.error || "Inference request failed.");
           appendMessage(messagesContainer, {
             role: "assistant",
-            mode: "ai_answer",
-            content: data.content,
-            provider: data.provider,
-            model: data.model,
-            sources: data.sources,
+            mode: "error",
+            content: data.error || "Inference request failed.",
           });
+          return;
         }
-        if (stateEpoch === reqEpoch) {
-          pendingBar.classList.add("hidden");
-          pendingInference = null;
-        }
+        appendMessage(messagesContainer, {
+          role: "assistant",
+          mode: "ai_answer",
+          content: data.content,
+          provider: data.provider,
+          model: data.model,
+          sources: data.sources,
+        });
+        pendingBar.classList.add("hidden");
+        pendingInference = null;
       } catch (_err) {
-        if (previewDialog.open) {
-          previewDialog.close();
-        }
-        if (stateEpoch === reqEpoch || activeConvId === reqConvId) {
-          showGlobalError("Network error during inference request.");
-        }
+        if (stateEpoch !== reqEpoch) return;
+        previewDialog.close();
+        previewConfirm.dataset.previewId = "";
+        showGlobalError("Network error during inference request.");
       } finally {
         inferInFlight = false;
         previewConfirm.disabled = false;

@@ -151,7 +151,10 @@ def add_message(
     verify_sources: bool = False,
 ) -> int:
     now = utc_now_iso()
-    conn.execute("BEGIN IMMEDIATE")
+    # Offline search owns the transaction for both messages.
+    owns_transaction = not conn.in_transaction
+    if owns_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     try:
         conv_row = conn.execute(
             "SELECT id FROM conversations WHERE id = ? AND user_id = ?",
@@ -175,13 +178,13 @@ def add_message(
             found_by_id = {int(r["chunk_id"]): r for r in rows}
             if len(found_by_id) != len(set(chunk_ids)):
                 raise SourceConflictError(
-                    "One or more source documents were deleted while generating the answer. The result was discarded."
+                    "One or more source documents were deleted before the result could be saved. The result was discarded."
                 )
             for src in sources:
                 row = found_by_id.get(src.chunk_id)
                 if row is None or int(row["document_id"]) != src.document_id or str(row["content"]) != src.excerpt:
                     raise SourceConflictError(
-                        "One or more source documents changed while generating the answer. The result was discarded."
+                        "One or more source documents changed before the result could be saved. The result was discarded."
                     )
 
         cursor = conn.execute(
@@ -217,13 +220,12 @@ def add_message(
             "UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?",
             (now, conversation_id, user_id),
         )
-        conn.execute("COMMIT")
+        if owns_transaction:
+            conn.execute("COMMIT")
         return message_id
     except Exception:
-        try:
+        if owns_transaction and conn.in_transaction:
             conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
         raise
 
 

@@ -5,12 +5,16 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import shutil
 import sqlite3
+import subprocess
 import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from flask import g
 
 from app import create_app
 from app.auth import create_or_reset_owner
@@ -24,7 +28,7 @@ from app.providers.base import (
     ProviderResponseError,
     ProviderStatus,
 )
-from app.providers.gemini import GeminiProvider, _NoRedirectHandler
+from app.providers.gemini import GeminiProvider
 from app.providers.mock import MockProvider
 from app.providers.registry import ProviderRegistry
 from app.services.context_builder import BuiltContext, TransmittedExcerpt
@@ -61,6 +65,7 @@ def test_init_db_isolation_and_configured_preferences(tmp_path: Path, monkeypatc
     try:
         prefs = get_all_preferences(conn)
         assert prefs == DEFAULT_PREFERENCES
+        assert dict(conn.execute("SELECT key, value FROM preferences")) == DEFAULT_PREFERENCES
     finally:
         conn.close()
 
@@ -80,6 +85,9 @@ def test_init_db_isolation_and_configured_preferences(tmp_path: Path, monkeypatc
         assert prefs2["max_output_tokens"] == "768"
         assert prefs2["provider"] == "mock"
         assert prefs2["external_inference_enabled"] == "0"
+        conn2.execute("UPDATE preferences SET value='256' WHERE key='max_output_tokens'")
+        init_db(custom_cfg.db_path, config=custom_cfg)
+        assert get_all_preferences(conn2) == {**prefs2, "max_output_tokens": "256"}
     finally:
         conn2.close()
 
@@ -134,7 +142,7 @@ def test_conversation_history_newest_200_and_omission_indicator(app_config, clie
         assert count_messages(conn, 1, conv_id) == 205
         msgs = get_messages(conn, 1, conv_id)
         assert len(msgs) == 200
-        assert msgs[0].content == "msg-005"
+        assert [m.content for m in msgs] == [f"msg-{i:03d}" for i in range(5, 205)]
         assert msgs[-1].content == "msg-204"
     finally:
         conn.close()
@@ -269,6 +277,14 @@ def test_inference_settings_consistency_and_zero_provider_calls(tmp_path: Path):
         headers=hdr,
     )
     assert conf_d.status_code == 403
+    assert call_count == 0
+    # Omit provider to exercise the policy check against the stored preview.
+    assert client.post(
+        "/api/inference/confirm",
+        json={"preview_id": pid_d, "confirmed": True, "request_id": "set-e"},
+        headers=hdr,
+    ).status_code == 403
+    assert call_count == 0
 
 
 def test_concurrent_deletion_during_inference_success_and_error(tmp_path: Path):
@@ -291,11 +307,7 @@ def test_concurrent_deletion_during_inference_success_and_error(tmp_path: Path):
             )
 
         def generate(self, request) -> InferenceResponse:
-            c = connect_db(cfg.db_path)
-            try:
-                hook_action["in_tx_during_generate"] = c.in_transaction
-            finally:
-                c.close()
+            hook_action["in_tx_during_generate"] = g.db.in_transaction
             if hook_action["fn"] is not None:
                 return hook_action["fn"]()
             return InferenceResponse(text="Dock 47 [S1]", provider="mock", model="mock-hook", cited_labels=("S1",))
@@ -408,7 +420,7 @@ def test_concurrent_inference_refusal_and_lock_release(tmp_path: Path):
     """F-09 & F-10: Concurrent inference is refused with 409 and lock is released on completion."""
     started = threading.Event()
     release = threading.Event()
-    should_block = {"active": True}
+    calls = []
 
     class _BlockingProvider(InferenceProvider):
         name = "mock"
@@ -426,7 +438,8 @@ def test_concurrent_inference_refusal_and_lock_release(tmp_path: Path):
             )
 
         def generate(self, request) -> InferenceResponse:
-            if should_block["active"]:
+            calls.append(request)
+            if len(calls) == 1:
                 started.set()
                 assert release.wait(timeout=5.0)
             return InferenceResponse(text="Dock 47 [S1]", provider="mock", model="mock-blocking", cited_labels=("S1",))
@@ -457,53 +470,50 @@ def test_concurrent_inference_refusal_and_lock_release(tmp_path: Path):
     conv_id = s["conversation"]["id"]
     cids = [src["chunk_id"] for src in s["sources"]]
 
-    def _preview():
-        return client1.post(
+    def _preview(client, headers):
+        return client.post(
             "/api/inference/preview",
             json={"conversation_id": conv_id, "question": "Which dock?", "provider": "mock", "chunk_ids": cids},
-            headers=hdr,
+            headers=headers,
         ).get_json()["preview"]["preview_id"]
 
-    pid1 = _preview()
-    pid2 = _preview()
-    pid3 = _preview()
+    worker = app.test_client()
+    worker_headers = {"X-CSRF-Token": login_client(worker)}
+    pid1 = _preview(worker, worker_headers)
+    pid2 = _preview(client1, hdr)
+    pid3 = _preview(client1, hdr)
 
-    results: dict[str, int] = {}
-
-    def _run_first():
-        c = app.test_client()
-        csrf_c = login_client(c)
-        r = c.post(
+    def confirm(client, headers, pid, rid):
+        return client.post(
             "/api/inference/confirm",
-            json={"preview_id": pid1, "confirmed": True, "request_id": "lock-1"},
-            headers={"X-CSRF-Token": csrf_c},
+            json={"preview_id": pid, "confirmed": True, "request_id": rid},
+            headers=headers,
         )
-        results["first"] = r.status_code
 
-    t1 = threading.Thread(target=_run_first)
-    t1.start()
-    assert started.wait(timeout=5.0)
+    assert confirm(client1, hdr, pid1, "wrong-session").status_code == 403
+    assert not calls
 
-    # Concurrent request while t1 holds inference_lock must be refused with 409
-    r2 = client1.post(
-        "/api/inference/confirm",
-        json={"preview_id": pid2, "confirmed": True, "request_id": "lock-2"},
-        headers=hdr,
-    )
-    assert r2.status_code == 409
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(confirm, worker, worker_headers, pid1, "lock-1")
+        try:
+            assert started.wait(timeout=5)
+            busy = confirm(client1, hdr, pid2, "lock-2")
+            assert busy.status_code == 409
+            assert "already in progress" in busy.get_json()["error"]
+            assert len(calls) == 1
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 200
 
-    release.set()
-    t1.join(timeout=5.0)
-    assert results["first"] == 200
-
-    # Subsequent request succeeds -> lock was properly released
-    should_block["active"] = False
+    assert confirm(worker, worker_headers, pid1, "replay").status_code == 409
+    assert len(calls) == 1
     r3 = client1.post(
         "/api/inference/confirm",
         json={"preview_id": pid3, "confirmed": True, "request_id": "lock-3"},
         headers=hdr,
     )
     assert r3.status_code == 200
+    assert len(calls) == 2
 
 
 def test_gemini_incomplete_http_bad_status_and_max_tokens_truncation(tmp_path: Path):
@@ -599,26 +609,42 @@ def test_gemini_incomplete_http_bad_status_and_max_tokens_truncation(tmp_path: P
 
 
 
+def _http_response(headers, body=b""):
+    class MemorySocket:
+        def makefile(self, mode):
+            return io.BytesIO(headers + b"\r\n\r\n" + body)
+
+    response = http.client.HTTPResponse(MemorySocket())
+    response.begin()
+    return response
+
+
+def test_incomplete_content_length():
+    # A bounded HTTPResponse.read can return valid JSON despite a short body.
+    body = b'{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}'
+    response = _http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 500", body)
+    provider = GeminiProvider(api_key="synthetic", model="fake", transport=lambda *_: response)
+    ctx = BuiltContext(question="dock?", system_instruction="sys", prompt_text="prompt",
+                       excerpts=(), evidence_char_count=0)
+    with pytest.raises(ProviderNetworkError, match="Incomplete"):
+        provider.generate(InferenceRequest(context=ctx))
+    assert response.isclosed()
+
+
 def test_gemini_redirect_prevention_through_actual_opener(monkeypatch):
-    """F-10: Verify GeminiProvider's default opener attaches _NoRedirectHandler and blocks redirects."""
-    captured = {}
-    orig_build_opener = urllib.request.build_opener
+    """Exercise urllib's redirect dispatch, faking only HTTPS I/O."""
+    calls = []
 
-    def _spy_build_opener(*handlers):
-        opener = orig_build_opener(*handlers)
-        captured["handlers"] = handlers
-        captured["opener"] = opener
+    def fake_https(handler, req):
+        calls.append(req.full_url)
+        assert len(calls) == 1
+        response = _http_response(b"HTTP/1.1 302 Found\r\nLocation: https://invalid.example/")
+        response.code = response.status
+        response.msg = response.reason
+        response.url = req.full_url
+        return response
 
-        def _fake_open(req, timeout=None):
-            for h in opener.handlers:
-                if isinstance(h, _NoRedirectHandler):
-                    h.redirect_request(req, None, 302, "Found", {}, "https://evil.example/")
-            raise AssertionError("_NoRedirectHandler was not attached to opener")
-
-        opener.open = _fake_open
-        return opener
-
-    monkeypatch.setattr(urllib.request, "build_opener", _spy_build_opener)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", fake_https)
 
     ctx = BuiltContext(
         question="Which dock?",
@@ -632,17 +658,9 @@ def test_gemini_redirect_prevention_through_actual_opener(monkeypatch):
 
     with pytest.raises(ProviderResponseError, match="redirect blocked"):
         provider.generate(req)
-    assert any(isinstance(h, _NoRedirectHandler) for h in captured["handlers"])
+    assert len(calls) == 1
 
 
-def test_frontend_f07_and_f08_guards():
-    """F-07 & F-08: Verify retention notice in delete confirmation and stateEpoch/cancel guards in app.js."""
-    js_path = Path(__file__).resolve().parent.parent / "app" / "static" / "js" / "app.js"
-    js_text = js_path.read_text(encoding="utf-8")
-
-    assert "saved conversation excerpts and generated answers" in js_text
-    assert "stateEpoch" in js_text
-    assert 'previewDialog.addEventListener("cancel"' in js_text
-    assert "if (previewCancel) previewCancel.disabled = true;" in js_text
-
-
+@pytest.mark.skipif(not shutil.which("node"), reason="Node required for workspace event tests")
+def test_workspace_events():
+    subprocess.run(["node", str(Path(__file__).with_name("workspace.js"))], check=True, timeout=10)

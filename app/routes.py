@@ -106,7 +106,7 @@ def _parse_int_strict(value: Any, name: str) -> tuple[int | None, str | None]:
         return None, f"{name} must be a positive integer."
     try:
         val = int(value)
-        if val <= 0:
+        if not 0 < val <= 2**63 - 1:
             return None, f"{name} must be a positive integer."
         return val, None
     except (ValueError, TypeError):
@@ -365,9 +365,6 @@ def api_search():
         conv = get_conversation(conn, session.user_id, conv_id)
         if conv is None:
             return jsonify({"error": "Conversation not found."}), 404
-    else:
-        conv = create_conversation(conn, session.user_id, title="New conversation")
-        conv_id = conv.id
 
     document_id, doc_err = _parse_int_strict(data.get("document_id"), "document_id")
     if doc_err:
@@ -382,16 +379,6 @@ def api_search():
     top_k = max(1, min(req_top_k, cfg.max_top_k))
 
     chunks = retrieve_chunks(conn, question, top_k=top_k, document_id=document_id)
-    maybe_update_title_from_question(conn, session.user_id, conv_id, question)
-    add_message(
-        conn,
-        user_id=session.user_id,
-        conversation_id=conv_id,
-        role="user",
-        mode="question",
-        content=question,
-    )
-
     if chunks:
         offline_text = (
             f"Offline search found {len(chunks)} matching excerpt"
@@ -404,17 +391,43 @@ def api_search():
             "Try different keywords or upload relevant .txt/.md documents."
         )
 
-    assistant_msg_id = add_message(
-        conn,
-        user_id=session.user_id,
-        conversation_id=conv_id,
-        role="assistant",
-        mode="offline_search",
-        content=offline_text,
-        sources=chunks,
-    )
+    try:
+        # Retrieve without holding the writer lock, then validate and save together.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if document_id is not None and get_document_summary(conn, document_id) is None:
+                raise SourceConflictError("Selected document was deleted during search.")
+            if conv_id is None:
+                conv_id = create_conversation(conn, session.user_id).id
+            maybe_update_title_from_question(conn, session.user_id, conv_id, question)
+            add_message(
+                conn,
+                user_id=session.user_id,
+                conversation_id=conv_id,
+                role="user",
+                mode="question",
+                content=question,
+            )
 
-    updated_conv = get_conversation(conn, session.user_id, conv_id)
+            assistant_msg_id = add_message(
+                conn,
+                user_id=session.user_id,
+                conversation_id=conv_id,
+                role="assistant",
+                mode="offline_search",
+                content=offline_text,
+                sources=chunks,
+                verify_sources=True,
+            )
+
+            updated_conv = get_conversation(conn, session.user_id, conv_id)
+    except ConversationNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except SourceConflictError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except sqlite3.Error:
+        return jsonify({"error": "Could not save the search. Please retry."}), 500
+
     return jsonify({
         "conversation": asdict(updated_conv) if updated_conv else None,
         "message_id": assistant_msg_id,

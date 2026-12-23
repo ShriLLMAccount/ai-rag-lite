@@ -1,8 +1,8 @@
 # ai-rag-lite Development Status
 
-**Milestone:** Phase 1 — Functional MVP + Batch 1 Remediation  
-**Last Updated:** 2026-12-21  
-**Target Completion:** 2026-12-22
+**Milestone:** Phase 1 — Functional MVP + Batch 1B verification
+
+**Last Updated:** 2026-12-22
 
 ## Completed
 
@@ -26,9 +26,14 @@
   - Gemini provider hardened with `_NoRedirectHandler` blocking HTTP redirects and dependency-injectable `transport`.
   - Unsupported citation label detection with persistent warning appended to saved assistant messages.
 - CLI scripts: `scripts/init_owner.py`, `scripts/benchmark.py`.
-- 35 automated tests passing offline under strict socket blocking.
-- Synthetic benchmark verified under 512 MB budget (`peak_rss_bytes` ~56.9 MB).
+- Batch 1B verified against `244f0c6`. Fixed the concurrency fixture, stale workspace responses, offline search rollback and source revalidation, invalid scope handling and silent short Gemini HTTP reads.
+- 54 tests passed offline with zero failures or skips, including Node workspace behavior tests. The JavaScript test skips if Node is missing from PATH. Git whitespace checks passed.
+- Synthetic benchmark verified under 512 MB budget (`peak_rss_bytes` 57,167,872 bytes excluding browser, mean retrieval 1.807 ms, reported p95 2.117 ms).
 - Public documentation: `README.md`, `docs/ARCHITECTURE_AND_SECURITY.md`, `.env.example`, `.gitignore`.
+
+## Readiness
+
+[Independent Batch 1B review](CODEX_BATCH1B_REVIEW.md) records the baseline failure, corrections, measurements and limitations. Ready for offline mock and limited legacy hardware trials. Private offline use requires trusted storage and acceptance of retained conversation excerpts. Before synthetic live testing, check the intended model and smoke-test the mock preview and confirmation flow in a real browser. Hold ordinary use pending browser checks, access to older records, duplicate evidence and retention review.
 
 ## Not Yet Verified / Deferred
 

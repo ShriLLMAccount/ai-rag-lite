@@ -184,9 +184,13 @@ class GeminiProvider(InferenceProvider):
         resp = None
         try:
             resp = transport_fn(http_req, timeout)
+            # HTTPResponse.read(n) can silently return a short body at EOF.
+            expected_length = getattr(resp, "length", None)
             raw_body = resp.read(self._max_response_bytes + 1)
             if len(raw_body) > self._max_response_bytes:
                 raise ProviderResponseError("Gemini response exceeded the maximum allowed size.")
+            if isinstance(expected_length, int) and len(raw_body) < expected_length:
+                raise ProviderNetworkError("Incomplete HTTP response from Gemini.")
         except urllib.error.HTTPError as exc:
             try:
                 status_code = exc.code
