@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.database import connect_db, init_db
 from app.services.documents import ingest_document
+from app.services.grounding import weak_evidence
 from app.services.retrieval import RetrievedChunk, build_safe_fts_query, retrieve_chunks
 
 # Two independent facts per bulletin. Every anchor must occur in an indexed chunk.
@@ -110,7 +111,7 @@ def seed(db):
 
 
 def evaluate(db, retrieve=retrieve_chunks):
-    times, scores, irrelevant = [], {}, 0
+    times, scores, flagged = [], {}, 0
     def search(query):
         start = time.perf_counter()
         hits = retrieve(db, query)
@@ -119,6 +120,7 @@ def evaluate(db, retrieve=retrieve_chunks):
 
     for category, query, labels in CASES:
         hits = search(query)
+        flagged += weak_evidence(query, hits)
         for level in ("document", "evidence"):
             ranks = []
             for label in labels.split("|"):
@@ -133,7 +135,10 @@ def evaluate(db, retrieve=retrieve_chunks):
             scores.setdefault(level, []).append(row)
             if level == "evidence":
                 scores.setdefault(category, []).append(row)
-    irrelevant = sum(bool(search(q)) for q in NEGATIVES)
+    negatives = [(q, search(q)) for q in NEGATIVES]
+    irrelevant = sum(bool(hits) for q, hits in negatives)
+    print("Advisories on answerable questions", flagged, "on negative hits",
+          sum(weak_evidence(q, hits) for q, hits in negatives))
     for label, rows in scores.items():
         print(label, len(rows), *(round(statistics.mean(col), 4) for col in zip(*rows)))
     print("negative hits", irrelevant, "/", len(NEGATIVES), "mean ms", round(statistics.mean(times), 3),

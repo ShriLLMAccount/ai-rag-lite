@@ -732,3 +732,9 @@ textarea {
   .icon-btn { min-height: 36px; }
   .compact-select { max-width: 65vw; }
 }
+
+.composer .follow-option { flex: 0 0 12rem; align-self: center; }
+@media (max-width: 760px) {
+  .composer { flex-wrap: wrap; }
+  .composer .follow-option { flex-basis: 100%; order: 1; }
+}

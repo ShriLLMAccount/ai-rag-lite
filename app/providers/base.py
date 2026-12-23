@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from app.config import MAX_ALLOWED_OUTPUT_TOKENS, MAX_INFERENCE_TIMEOUT_SECONDS
 from app.services.context_builder import BuiltContext
 
 
@@ -49,6 +50,14 @@ class InferenceRequest:
     max_output_tokens: int = 512
     timeout_seconds: int = 30
 
+    def __post_init__(self):
+        if type(self.max_output_tokens) is not int or not 32 <= self.max_output_tokens <= MAX_ALLOWED_OUTPUT_TOKENS:
+            raise ProviderConfigError("Invalid output token limit.")
+        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= MAX_INFERENCE_TIMEOUT_SECONDS:
+            raise ProviderConfigError("Invalid inference timeout.")
+        if not self.context.question.strip() or not self.context.prompt_text.strip():
+            raise ProviderConfigError("A question and prompt are required.")
+
 
 @dataclass(frozen=True)
 class InferenceResponse:
@@ -58,6 +67,7 @@ class InferenceResponse:
     cited_labels: tuple[str, ...] = ()
     finish_reason: str | None = None
     truncated: bool = False
+    usage: dict[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +78,8 @@ class ProviderStatus:
     configured: bool
     model: str
     note: str
+    capabilities: tuple[str, ...] = ("grounded_text",)
+    max_output_tokens: int = MAX_ALLOWED_OUTPUT_TOKENS
 
 
 class InferenceProvider(ABC):

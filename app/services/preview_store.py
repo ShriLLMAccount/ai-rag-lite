@@ -26,6 +26,7 @@ class PreviewRecord:
     max_output_tokens: int
     created_at: float
     expires_at: float
+    turns: tuple[tuple[int, str], ...] = ()
 
 
 class PreviewStore:
@@ -66,6 +67,7 @@ class PreviewStore:
         system_instruction: str,
         max_output_tokens: int,
         ttl_seconds: float | None = None,
+        turns: tuple[tuple[int, str], ...] = (),
     ) -> PreviewRecord:
         """Create and store a new opaque preview record."""
         now = time.time()
@@ -90,6 +92,7 @@ class PreviewStore:
             max_output_tokens=max_output_tokens,
             created_at=now,
             expires_at=expires_at,
+            turns=turns,
         )
 
         with self._lock:

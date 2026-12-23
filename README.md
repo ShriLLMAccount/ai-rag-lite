@@ -188,3 +188,13 @@ See [docs/ARCHITECTURE_AND_SECURITY.md](docs/ARCHITECTURE_AND_SECURITY.md) for t
 - Additional providers: Google Colab notebook inference, OpenRouter, OpenAI-compatible endpoints, optional local inference
 - Optional semantic embeddings and hybrid search (behind `RetrievalBackend` protocol)
 - Additional document formats (PDF, DOCX) and optional Docker packaging
+
+## Provider checks and follow-ups
+
+Settings shows local or external classification, configuration, model, output budget and timeout. **Configured** only means local configuration is present. Save settings first. **Preview synthetic provider test** shows a fixed request. Only confirmation runs it. An external check may consume quota and sends no documents or history. It does not verify answer quality. Confirm that your chosen model is available before testing. No live provider verification has been performed.
+
+For a follow-up, check **Include previous question** before searching. This uses one previous user question (up to 500 characters) to help resolve references. Preview shows it before generation. The option defaults off and resets after a successful search. For private topics, leave it off and restate only the necessary information. Never include credentials.
+
+Limited keyword overlap is a suggestion to refine the question or inspect evidence. It does not hide results or block generation. Sources may disagree. Check each excerpt even when citation labels match.
+
+See [provider integration](docs/PROVIDER_INTEGRATION.md) for the offline adapter example and test contract.

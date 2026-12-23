@@ -87,6 +87,36 @@
   // Settings page handler
   const settingsForm = document.getElementById("settings-form");
   if (settingsForm) {
+    const diagnostic = document.getElementById("diagnostic");
+    const notice = document.getElementById("diagnostic-status");
+    let settingsVersion = 0;
+    settingsForm.addEventListener("input", () => {
+      settingsVersion++;
+      diagnostic.disabled = true;
+      notice.textContent = "Save changes before testing.";
+    });
+    diagnostic.addEventListener("click", async () => {
+      const version = settingsVersion;
+      diagnostic.disabled = true;
+      const provider = document.getElementById("provider-select").value;
+      const send = fields => requestData("/api/inference/diagnostic", {
+        method: "POST", headers: headers(true), body: JSON.stringify({provider, ...fields}),
+      });
+      try {
+        const preview = await send({prepare: true});
+        if (version !== settingsVersion) return;
+        const warning = preview.external ? "External request. This can consume quota." : "Local test only.";
+        if (!confirm([warning, provider + " · " + preview.model, preview.instruction, preview.prompt,
+                      "32 output tokens. No history or documents. Run once?"].join("\n"))) {
+          notice.textContent = "Cancelled before generation.";
+          return;
+        }
+        notice.textContent = "Testing…";
+        const result = await send({confirmed: true, preview_id: preview.preview_id});
+        notice.textContent = provider + " · " + preview.model + " — " + result.message;
+      } catch (error) { notice.textContent = error.message; }
+      finally { if (version === settingsVersion) diagnostic.disabled = false; }
+    });
     settingsForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const status = document.getElementById("settings-status");
@@ -116,6 +146,8 @@
         document.documentElement.setAttribute("data-theme", payload.theme);
         status.className = "status-msg ok";
         status.textContent = "Settings saved.";
+        notice.textContent = "Connectivity unverified.";
+        diagnostic.disabled = false;
       } catch (_err) {
         status.className = "status-msg err";
         status.textContent = "Network error while saving settings.";
@@ -420,6 +452,7 @@
       const payload = {
         question,
         conversation_id: activeConvId,
+        follow_up: Boolean(byId("follow-up").checked),
         document_id: docScope && docScope.value ? Number(docScope.value) : null,
       };
 
@@ -484,17 +517,20 @@
           sources: data.sources,
         });
 
+        byId("follow-up").checked = false;
         if (questionInput.value.trim() === question) questionInput.value = "";
 
         if (data.sources && data.sources.length > 0) {
           pendingInference = {
             question,
+            previous_id: data.previous_id,
             conversation_id: activeConvId,
             provider: activeProvider,
             chunk_ids: data.sources.map((s) => s.chunk_id),
           };
           pendingSummary.textContent = `Optional: generate an AI answer using ${data.sources.length} retrieved excerpt(s) with provider "${activeProvider}".`;
           if (previewBtn) previewBtn.disabled = false;
+          if (data.previous_id) pendingSummary.textContent += " Includes the previous question.";
           pendingBar.classList.remove("hidden");
         } else {
           pendingInference = null;
@@ -554,6 +590,8 @@
           : `Local provider "${p.provider_display_name}" (${p.model}) — no external network call will be made.`;
 
         const lines = [`Question:\n${p.question}`, ""];
+        if (p.previous) lines.unshift("Previous question included:", p.previous, "");
+        if (p.weak_evidence) lines.unshift("Limited keyword overlap. Review relevance before confirming.", "");
         if (p.dropped_sources > 0) {
           lines.push(`(${p.dropped_sources} previously selected excerpt(s) were deleted and excluded.)\n`);
         }

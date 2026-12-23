@@ -11,7 +11,9 @@ import urllib.request
 from typing import Any, Callable
 
 from app.services.citations import citation_labels
-from app.auth import redact_secrets
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from contextlib import suppress
 from app.config import MAX_PROVIDER_RESPONSE_BYTES
 from app.providers.base import (
     InferenceProvider,
@@ -28,6 +30,18 @@ from app.providers.base import (
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+def _retry_hint(headers):
+    value = (headers or {}).get("Retry-After", "").strip()
+    if value.isascii() and value.isdigit() and len(value) <= 9:
+        seconds = int(value)
+    else:
+        try:
+            seconds = max(0, int((parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()) + 1)
+        except (TypeError, ValueError, OverflowError):
+            return " Check quota and try again later."
+    return f" Retry after {seconds} seconds."
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -56,6 +70,10 @@ class GeminiProvider(InferenceProvider):
     ) -> None:
         self._api_key = (api_key or "").strip()
         self._model = (model or "").strip()
+        if self._api_key and self._api_key in self._model:
+            self._model = ""
+        if not self._api_key.isascii() or not self._api_key.isprintable() or " " in self._api_key:
+            self._api_key = ""
         self._max_response_bytes = max_response_bytes
         self._transport = transport
 
@@ -79,6 +97,7 @@ class GeminiProvider(InferenceProvider):
             configured=configured,
             model=self._model or "(unconfigured)",
             note=note,
+            capabilities=("grounded_text", "token_limit", "usage", "truncation"),
         )
 
     def build_http_request(self, request: InferenceRequest) -> urllib.request.Request:
@@ -121,15 +140,14 @@ class GeminiProvider(InferenceProvider):
             # Escaped lone surrogates can survive JSON decoding and break SQLite writes.
             json.dumps(data, ensure_ascii=False).encode("utf-8")
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise ProviderResponseError("Gemini returned malformed JSON.") from exc
+            raise ProviderResponseError("Gemini returned malformed JSON.") from None
 
         if not isinstance(data, dict):
             raise ProviderResponseError("Gemini returned an unexpected response structure.")
 
         prompt_feedback = data.get("promptFeedback")
         if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
-            reason = str(prompt_feedback["blockReason"])
-            raise ProviderResponseError(f"Gemini blocked the request ({reason}).")
+            raise ProviderResponseError("Gemini blocked the request. Review your question and excerpts.")
 
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates:
@@ -139,26 +157,26 @@ class GeminiProvider(InferenceProvider):
         if not isinstance(first, dict):
             raise ProviderResponseError("Gemini returned an invalid candidate entry.")
 
+        finish_reason = first.get("finishReason")
+        if finish_reason not in (None, "STOP", "MAX_TOKENS"):
+            raise ProviderResponseError("Gemini blocked or interrupted the answer. Review the request.")
+        truncated = finish_reason == "MAX_TOKENS"
         content = first.get("content")
         parts = content.get("parts") if isinstance(content, dict) else None
         if not isinstance(parts, list) or not parts:
-            finish_reason = first.get("finishReason")
-            if finish_reason:
-                raise ProviderResponseError(f"Gemini returned no text content (finishReason={finish_reason}).")
-            raise ProviderResponseError("Gemini returned empty response content.")
-
-        text_segments = [
-            str(part["text"])
-            for part in parts
-            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip()
-        ]
-        answer_text = "\n".join(text_segments).strip()
-        if not answer_text:
-            raise ProviderResponseError("Gemini returned blank response text.")
-
-        raw_finish_reason = first.get("finishReason")
-        finish_reason = str(raw_finish_reason).strip() if raw_finish_reason is not None and str(raw_finish_reason).strip() else None
-        truncated = finish_reason == "MAX_TOKENS"
+            raise ProviderResponseError("Gemini returned no answer. Check the output token budget.")
+        segments = []
+        for part in parts:
+            if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                raise ProviderResponseError("Gemini returned an unexpected content part.")
+            if not part.get("thought"):
+                segments.append(part["text"])
+        answer_text = "\n".join(segments).strip()
+        if not answer_text or self._api_key in answer_text:
+            raise ProviderResponseError("Gemini returned blank or unsafe text. Review the request.")
+        metadata = data.get("usageMetadata")
+        usage = {key: metadata[key] for key in ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")
+                 if isinstance(metadata, dict) and type(metadata.get(key)) is int and metadata[key] >= 0}
 
         cited = citation_labels(answer_text)
         return InferenceResponse(
@@ -168,6 +186,7 @@ class GeminiProvider(InferenceProvider):
             cited_labels=cited,
             finish_reason=finish_reason,
             truncated=truncated,
+            usage=usage or None,
         )
 
     def generate(self, request: InferenceRequest) -> InferenceResponse:
@@ -196,36 +215,34 @@ class GeminiProvider(InferenceProvider):
         except urllib.error.HTTPError as exc:
             try:
                 status_code = exc.code
+                if status_code == 400:
+                    raise ProviderResponseError("Gemini rejected the request. Check key, model and token settings.") from None
                 if status_code in (401, 403):
-                    raise ProviderAuthError("Gemini authentication failed. Check GEMINI_API_KEY and model access.") from exc
+                    raise ProviderAuthError("Gemini authentication failed. Check GEMINI_API_KEY and model access.") from None
                 if status_code == 429:
-                    raise ProviderRateLimitError("Gemini rate limit or quota exceeded. Please try again later.") from exc
+                    raise ProviderRateLimitError("Gemini rate limit or quota exceeded." + _retry_hint(exc.headers)) from None
                 if status_code == 404:
                     raise ProviderConfigError(
                         f"Gemini model '{self._model}' was not found or is unavailable for this API version."
-                    ) from exc
+                    ) from None
                 if status_code >= 500:
-                    raise ProviderNetworkError(f"Gemini service error (HTTP {status_code}).") from exc
-                raise ProviderResponseError(f"Gemini rejected the request (HTTP {status_code}).") from exc
+                    raise ProviderNetworkError(f"Gemini service error (HTTP {status_code}).") from None
+                raise ProviderResponseError(f"Gemini rejected the request (HTTP {status_code}).") from None
             finally:
                 exc.close()
         except http.client.HTTPException as exc:
-            safe_msg = redact_secrets(str(exc), (self._api_key,))
-            raise ProviderNetworkError(
-                f"Incomplete or malformed HTTP response from Gemini: {safe_msg}"
-            ) from exc
-        except (socket.timeout, TimeoutError) as exc:
-            raise ProviderTimeoutError(f"Gemini request timed out after {timeout}s.") from exc
+            raise ProviderNetworkError("Incomplete or malformed Gemini HTTP response.") from None
+        except (socket.timeout, TimeoutError):
+            raise ProviderTimeoutError(f"Gemini request timed out after {timeout}s.") from None
         except urllib.error.URLError as exc:
-            if isinstance(exc.reason, (socket.timeout, TimeoutError)):
-                raise ProviderTimeoutError(f"Gemini request timed out after {timeout}s.") from exc
-            safe_reason = redact_secrets(str(exc.reason), (self._api_key,))
-            raise ProviderNetworkError(f"Network error contacting Gemini: {safe_reason}") from exc
-        except OSError as exc:
-            safe_msg = redact_secrets(str(exc), (self._api_key,))
-            raise ProviderNetworkError(f"Network error contacting Gemini: {safe_msg}") from exc
+            if isinstance(exc.reason, TimeoutError):
+                raise ProviderTimeoutError("Gemini request timed out.") from None
+            raise ProviderNetworkError("Cannot reach Gemini. Check your network connection.") from None
+        except OSError:
+            raise ProviderNetworkError("Gemini connection interrupted. Check your network.") from None
         finally:
             if resp is not None and hasattr(resp, "close"):
-                resp.close()
+                with suppress(OSError, http.client.HTTPException):
+                    resp.close()
 
         return self._parse_response(raw_body)

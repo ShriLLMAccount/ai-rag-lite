@@ -25,7 +25,7 @@
     <select id="provider-select" name="provider">
       {% for st in provider_statuses %}
         <option value="{{ st.name }}" {% if prefs.get('provider') == st.name %}selected{% endif %}>
-          {{ st.display_name }} ({{ st.model }}) — {% if st.configured %}Ready{% else %}Not configured{% endif %}
+          {{ st.display_name }} ({{ st.model }}) — {% if st.configured %}Configured{% else %}Not configured{% endif %}
         </option>
       {% endfor %}
     </select>
@@ -53,10 +53,13 @@
 
   <section class="card">
     <h2>Provider status</h2>
+    <p>Timeout {{ timeout_seconds }} seconds per socket operation. Configuration does not verify connectivity or credentials.</p>
+    <button type="button" class="btn btn-secondary" id="diagnostic">Preview synthetic provider test</button>
+    <p id="diagnostic-status" role="status">External tests may consume quota. No documents or history are included.</p>
     <ul class="status-list">
       {% for st in provider_statuses %}
         <li>
-          <strong>{{ st.display_name }}</strong>
+          <strong>{{ st.display_name }}</strong> · {{ "External" if st.is_external else "Local" }}
           <span class="mode-tag {% if st.configured %}tag-offline{% else %}tag-error{% endif %}">
             {% if st.configured %}Configured{% else %}Unavailable{% endif %}
           </span>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from app.services.grounding import weak_evidence
 from app.providers.base import (
     InferenceProvider,
     InferenceRequest,
@@ -77,7 +78,9 @@ class MockProvider(InferenceProvider):
         if len(best_sentence) > 300:
             best_sentence = best_sentence[:297].rstrip() + "..."
 
-        text = f"Based on the supplied evidence, {best_sentence} [{best_label}]"
+        prefix = ("Limited overlap. This passage may not answer the question:"
+                  if weak_evidence(request.context.question, excerpts) else "Matching passage:")
+        text = f"{prefix} {best_sentence} [{best_label}]"
         return InferenceResponse(
             text=text,
             provider=self.name,

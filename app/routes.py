@@ -19,6 +19,7 @@ from flask import (
     url_for,
 )
 
+from app.services.grounding import recent_questions, safe_previous, weak_evidence
 from app.services.citations import citation_labels
 from app.auth import (
     SESSION_COOKIE_NAME,
@@ -303,6 +304,7 @@ def settings():
         prefs=prefs,
         provider_statuses=registry.statuses(),
         max_top_k=cfg.max_top_k,
+        timeout_seconds=cfg.inference_timeout_seconds,
         max_allowed_output_tokens=MAX_ALLOWED_OUTPUT_TOKENS,
         chunk_size=cfg.chunk_size,
         chunk_overlap=cfg.chunk_overlap,
@@ -478,7 +480,15 @@ def api_search():
     req_top_k = req_top_k or pref_top_k
     top_k = max(1, min(req_top_k, cfg.max_top_k))
 
-    chunks = retrieve_chunks(conn, question, top_k=top_k, document_id=document_id)
+    follow = data.get("follow_up", False)
+    if not isinstance(follow, bool):
+        abort(400)
+    previous = recent_questions(conn, conv_id) if follow and conv_id else []
+    if follow and (not previous or not safe_previous(previous[0][1], (cfg.secret_key, cfg.gemini_api_key))):
+        return jsonify(error="No eligible previous question. Uncheck follow-up and restate the topic."), 400
+    query = (previous[0][1] + " " + question)[-cfg.max_question_chars:] if follow else question
+    chunks = retrieve_chunks(conn, query, top_k=top_k, document_id=document_id)
+    weak = weak_evidence(question, chunks)
     if chunks:
         offline_text = (
             f"Offline search found {len(chunks)} matching excerpt"
@@ -491,6 +501,9 @@ def api_search():
             "Try different keywords or upload relevant .txt/.md documents."
         )
 
+    if weak:
+        offline_text += " Limited keyword overlap. These excerpts may be unrelated. Try adding specific names or terms."
+
     try:
         # Retrieve without holding the writer lock, then validate and save together.
         with conn:
@@ -499,6 +512,8 @@ def api_search():
                 raise SourceConflictError("Selected document was deleted during search.")
             if conv_id is None:
                 conv_id = create_conversation(conn, session.user_id).id
+            if follow and recent_questions(conn, conv_id) != previous:
+                return jsonify(error="Conversation changed. Repeat your search."), 409
             maybe_update_title_from_question(conn, session.user_id, conv_id, question)
             add_message(
                 conn,
@@ -529,6 +544,8 @@ def api_search():
     return jsonify({
         "conversation": asdict(updated_conv) if updated_conv else None,
         "message_id": assistant_msg_id,
+        "weak_evidence": weak,
+        "previous_id": previous[0][0] if follow else None,
         "mode": "offline_search",
         "content": offline_text,
         "sources": [_serialize_chunk(c) for c in chunks],
@@ -631,6 +648,14 @@ def api_inference_preview():
             )
         )
 
+    turns = ()
+    if data.get("previous_id") is not None:
+        turns = tuple(recent_questions(conn, conv_id))
+        if (len(turns) != 2 or turns[0][1] != question or type(data["previous_id"]) is not int
+                or turns[1][0] != data["previous_id"]
+                or not safe_previous(turns[1][1], (cfg.secret_key, cfg.gemini_api_key))):
+            return jsonify(error="Previous question unavailable or changed. Search again."), 409
+
     try:
         context = build_rag_context(
             question,
@@ -638,6 +663,7 @@ def api_inference_preview():
             max_question_chars=cfg.max_question_chars,
             max_context_chars=cfg.max_context_chars,
             max_chunks=cfg.max_top_k,
+            previous=turns[1][1] if turns else "",
         )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -648,6 +674,12 @@ def api_inference_preview():
     max_tokens = _parse_int_opt(prefs.get("max_output_tokens"), cfg.max_output_tokens) or cfg.max_output_tokens
     max_tokens = max(32, min(max_tokens, MAX_ALLOWED_OUTPUT_TOKENS))
 
+    if max_tokens > p_status.max_output_tokens:
+        return jsonify(error="Lower the output token limit for this provider."), 400
+    if p_status.is_external and any(value and value in context.prompt_text
+                                    for value in (cfg.secret_key, cfg.gemini_api_key)):
+        return jsonify(error="A server secret was detected. Remove it before previewing."), 400
+
     record = preview_store.create(
         token_hash=session.token_hash,
         user_id=session.user_id,
@@ -656,6 +688,7 @@ def api_inference_preview():
         model=p_status.model,
         is_external=p_status.is_external,
         question=context.question,
+        turns=turns,
         chunk_ids=tuple(c.chunk_id for c in revalidated),
         document_ids=tuple(c.document_id for c in revalidated),
         source_labels=tuple(c.source_label for c in revalidated),
@@ -673,6 +706,8 @@ def api_inference_preview():
             "is_external": record.is_external,
             "conversation_id": record.conversation_id,
             "question": record.question,
+            "previous": turns[1][1] if turns else "",
+            "weak_evidence": weak_evidence(question, revalidated),
             "system_instruction": record.system_instruction,
             "excerpts": [
                 {
@@ -830,10 +865,13 @@ def api_inference_confirm():
             )
         )
 
+    if record.turns and tuple(recent_questions(conn, conv_id)) != record.turns:
+        return jsonify(error="Follow-up context changed. Search and preview again."), 409
     try:
         context = build_rag_context(
             record.question,
             revalidated,
+            previous=record.turns[1][1] if record.turns else "",
             max_question_chars=cfg.max_question_chars,
             max_context_chars=cfg.max_context_chars,
             max_chunks=cfg.max_top_k,
@@ -841,7 +879,9 @@ def api_inference_confirm():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    max_tokens = max(32, min(int(record.max_output_tokens), MAX_ALLOWED_OUTPUT_TOKENS))
+    if record.system_instruction != context.system_instruction or record.max_output_tokens > p_status.max_output_tokens:
+        return jsonify(error="Provider limits or instructions changed. Preview again."), 409
+    max_tokens = record.max_output_tokens
 
     inf_lock = current_app.extensions["inference_lock"]
     if not inf_lock.acquire(blocking=False):
@@ -944,6 +984,8 @@ def api_inference_confirm():
         "truncated": bool(response.truncated),
         "sources": [_serialize_chunk(c) for c in revalidated],
     }
+    if response.usage:
+        payload["usage"] = response.usage
     if response.finish_reason:
         payload["finish_reason"] = response.finish_reason
     if truncation_warning:
@@ -1028,3 +1070,55 @@ def api_update_settings():
         raise
 
     return jsonify({"preferences": get_all_preferences(conn)})
+
+
+@main_bp.post("/api/inference/diagnostic")
+@login_required
+@csrf_required
+def provider_diagnostic():
+    """Prepare or consume a single-use synthetic test. Never read chat or document rows."""
+    from app.services.context_builder import BuiltContext
+
+    data = _get_json_body()
+    prefs = get_all_preferences(g.db)
+    name = prefs["provider"]
+    provider = current_app.extensions["provider_registry"].get(name)
+    if not provider or data.get("provider") != name:
+        return jsonify(error="Save provider settings first."), 409
+    status = provider.status()
+    if status.is_external and prefs["external_inference_enabled"] != "1":
+        return jsonify(error="External inference is disabled."), 403
+    if not status.configured:
+        return jsonify(error=status.note), 400
+    store = current_app.extensions["preview_store"]
+    prompt = "Reply with OK."
+    instruction = "Synthetic connectivity check."
+    if data.get("prepare") is True:
+        record = store.create(
+            token_hash=g.session.token_hash, user_id=g.session.user_id, conversation_id=0,
+            provider=name, model=status.model, is_external=status.is_external, question=prompt,
+            chunk_ids=(), document_ids=(), source_labels=(), evidence_texts=(),
+            system_instruction=instruction, max_output_tokens=32,
+        )
+        return jsonify(preview_id=record.preview_id, model=status.model, external=status.is_external,
+                       instruction=instruction, prompt=prompt)
+    if data.get("confirmed") is not True or not data.get("preview_id"):
+        return jsonify(error="Preview and confirm the synthetic test first."), 400
+    record, code, error = store.claim(data["preview_id"], g.session.token_hash)
+    if record is None:
+        return jsonify(error=error), code
+    if (record.conversation_id != 0 or record.provider != name or record.model != status.model
+            or record.is_external != status.is_external or record.user_id != g.session.user_id):
+        return jsonify(error="Diagnostic settings changed. Preview again."), 409
+    lock = current_app.extensions["inference_lock"]
+    if not lock.acquire(blocking=False):
+        return jsonify(error="Another request is in progress."), 409
+    try:
+        context = BuiltContext(record.question, record.system_instruction, (), record.question, 0)
+        provider.generate(InferenceRequest(context, record.max_output_tokens,
+                                           current_app.config["APP_CONFIG"].inference_timeout_seconds))
+        return jsonify(message="External provider responded." if status.is_external else "Local mock responded.")
+    except ProviderError as exc:
+        return jsonify(error=exc.user_message), 502
+    finally:
+        lock.release()

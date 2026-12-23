@@ -2,13 +2,23 @@
 
 Updated 2026-12-22
 
+## Batch 4
+
+- [x] Baseline 178cdc6 verified with 62 tests. Independent Chromium desktop and mobile-width checks passed on that baseline.
+- [x] Provider contract and Gemini parsing changes
+- [x] Synthetic diagnostic, optional previous question and evidence guidance implemented
+- [x] 68 tests passed including Node. Repository Recall@4 held at 96.15%. Combined benchmark peak was 56.9 MB.
+- [ ] Repeat Chromium checks on Batch 4. Verify Gemini model access before any authorized live synthetic test.
+
+See [Batch 4 verification](BATCH4_REPORT.md). All external calls were simulated.
+
 ## Batch 2 and 3 checklist
 
 - [x] Verified main at eda89e0 with 54 passing tests. Previous independent Chromium smoke passed on that commit only.
 - [x] Library management, retention, input and transaction safeguards
 - [x] Retrieval baseline, measured improvements and citation checks
 - [x] Full offline regression suite including Node event checks, performance runs and documentation
-- [ ] Repeat a real-browser smoke on the revised workspace
+- [x] Independent desktop and mobile-width Chromium checks completed on 178cdc6
 
 ## Verification
 
@@ -16,7 +26,7 @@ Updated 2026-12-22
 
 Schema v1 remains compatible. Initialization adds a non-unique content hash index. Existing files, duplicates, chunk boundaries and history survive. External inference remains disabled by default.
 
-Next, exercise filtering, document inspection, both deletion choices, older history, clipboard, scope changes and confirmation in a disposable browser profile with mock inference. Verify the configured model separately before synthetic live testing.
+For Batch 4, exercise filtering, document inspection, both deletion choices, older history, clipboard, scope changes and confirmation in a disposable browser profile with mock inference. Verify the configured model separately before synthetic live testing.
 
 ## Not Yet Verified / Deferred
 
