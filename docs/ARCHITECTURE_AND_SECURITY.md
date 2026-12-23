@@ -24,9 +24,15 @@
 - Session tokens are stored as SHA-256 digests so reading `sessions` alone does not yield active bearer cookies.
 - API keys (`GEMINI_API_KEY`) are read from environment variables on the server only and are never written to SQLite, templates, JS, URLs, or logs.
 
+## Document Deletion & Data Retention
+
+- Deleting a document atomically removes its `documents` row, its `document_chunks` rows, and its `chunks_fts` full-text search index entries, and sets `document_id` and `chunk_id` foreign keys in `message_sources` to `NULL`.
+- Previously saved conversation excerpts (`message_sources.excerpt`) and generated AI answers (`messages.content`) that referenced the deleted document remain in SQLite conversation history unless the corresponding conversations are also deleted.
+- Deleted documents and chunks cannot be used for new searches, previews, or confirmed inference requests.
+
 ## Request & Privacy Boundaries
 
 1. User asks a question -> local FTS5 + BM25 search runs offline.
 2. External inference is disabled by default even when `GEMINI_API_KEY` is set.
-3. Preview step revalidates selected `chunk_id`s against SQLite (dropping deleted sources) and constructs a bounded payload (`<= 2,000` char question, `<= 4,800` chars evidence, `<= 4` chunks) without filenames, paths, credentials, or prior chat history.
-4. Confirm step requires `confirmed: true`, deduplicates `request_id`, enforces a single active inference request lock, and persists the response or structured error without falling back to another provider.
+3. Preview step revalidates selected `chunk_id`s against SQLite (rejecting missing/deleted sources with HTTP `400`) and constructs a bounded payload (`<= 2,000` char question, `<= 4,800` chars evidence, `<= 4` chunks) without filenames, paths, credentials, or prior chat history.
+4. Confirm step requires `confirmed: true`, deduplicates `request_id`, enforces a single active inference request lock, revalidates settings and sources, and persists the response or structured error without falling back to another provider.

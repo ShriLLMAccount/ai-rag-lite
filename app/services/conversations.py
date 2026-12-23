@@ -9,6 +9,14 @@ from app.database import utc_now_iso
 from app.services.retrieval import RetrievedChunk
 
 
+class ConversationNotFoundError(ValueError):
+    """Raised when a target conversation no longer exists."""
+
+
+class SourceConflictError(ValueError):
+    """Raised when one or more source chunks were deleted or modified."""
+
+
 @dataclass(frozen=True)
 class ConversationSummary:
     id: int
@@ -140,13 +148,42 @@ def add_message(
     provider: str | None = None,
     model: str | None = None,
     sources: list[RetrievedChunk] | None = None,
+    verify_sources: bool = False,
 ) -> int:
-    conv = get_conversation(conn, user_id, conversation_id)
-    if conv is None:
-        raise ValueError("Conversation not found.")
     now = utc_now_iso()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        conv_row = conn.execute(
+            "SELECT id FROM conversations WHERE id = ? AND user_id = ?",
+            (conversation_id, user_id),
+        ).fetchone()
+        if conv_row is None:
+            raise ConversationNotFoundError("Conversation not found.")
+
+        if verify_sources and sources:
+            chunk_ids = [src.chunk_id for src in sources]
+            placeholders = ",".join("?" for _ in chunk_ids)
+            rows = conn.execute(
+                f"""
+                SELECT dc.id AS chunk_id, dc.document_id AS document_id, dc.content AS content
+                FROM document_chunks dc
+                JOIN documents d ON d.id = dc.document_id
+                WHERE dc.id IN ({placeholders})
+                """,
+                tuple(chunk_ids),
+            ).fetchall()
+            found_by_id = {int(r["chunk_id"]): r for r in rows}
+            if len(found_by_id) != len(set(chunk_ids)):
+                raise SourceConflictError(
+                    "One or more source documents were deleted while generating the answer. The result was discarded."
+                )
+            for src in sources:
+                row = found_by_id.get(src.chunk_id)
+                if row is None or int(row["document_id"]) != src.document_id or str(row["content"]) != src.excerpt:
+                    raise SourceConflictError(
+                        "One or more source documents changed while generating the answer. The result was discarded."
+                    )
+
         cursor = conn.execute(
             """
             INSERT INTO messages(conversation_id, role, mode, content, provider, model, created_at)
@@ -190,6 +227,21 @@ def add_message(
         raise
 
 
+def count_messages(
+    conn: sqlite3.Connection,
+    user_id: int,
+    conversation_id: int,
+) -> int:
+    conv = get_conversation(conn, user_id, conversation_id)
+    if conv is None:
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    return int(row["cnt"]) if row is not None else 0
+
+
 def get_messages(
     conn: sqlite3.Connection,
     user_id: int,
@@ -204,10 +256,14 @@ def get_messages(
     msg_rows = conn.execute(
         """
         SELECT id, conversation_id, role, mode, content, provider, model, created_at
-        FROM messages
-        WHERE conversation_id = ?
+        FROM (
+            SELECT id, conversation_id, role, mode, content, provider, model, created_at
+            FROM messages
+            WHERE conversation_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+        )
         ORDER BY id ASC
-        LIMIT ?
         """,
         (conversation_id, bounded_limit),
     ).fetchall()

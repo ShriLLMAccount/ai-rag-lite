@@ -175,6 +175,12 @@ textarea {
   color: var(--warn-text);
 }
 
+.alert-info {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
 .status-msg {
   font-size: 0.85rem;
   margin-top: 0.35rem;

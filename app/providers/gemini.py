@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import socket
@@ -153,12 +154,18 @@ class GeminiProvider(InferenceProvider):
         if not answer_text:
             raise ProviderResponseError("Gemini returned blank response text.")
 
+        raw_finish_reason = first.get("finishReason")
+        finish_reason = str(raw_finish_reason).strip() if raw_finish_reason is not None and str(raw_finish_reason).strip() else None
+        truncated = finish_reason == "MAX_TOKENS"
+
         cited = tuple(dict.fromkeys(_CITATION_RE.findall(answer_text)))
         return InferenceResponse(
             text=answer_text,
             provider=self.name,
             model=self._model,
             cited_labels=cited,
+            finish_reason=finish_reason,
+            truncated=truncated,
         )
 
     def generate(self, request: InferenceRequest) -> InferenceResponse:
@@ -196,6 +203,11 @@ class GeminiProvider(InferenceProvider):
                 raise ProviderResponseError(f"Gemini rejected the request (HTTP {status_code}).") from exc
             finally:
                 exc.close()
+        except http.client.HTTPException as exc:
+            safe_msg = redact_secrets(str(exc), (self._api_key,))
+            raise ProviderNetworkError(
+                f"Incomplete or malformed HTTP response from Gemini: {safe_msg}"
+            ) from exc
         except (socket.timeout, TimeoutError) as exc:
             raise ProviderTimeoutError(f"Gemini request timed out after {timeout}s.") from exc
         except urllib.error.URLError as exc:

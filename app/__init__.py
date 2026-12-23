@@ -22,13 +22,7 @@ def create_app(
 ) -> Flask:
     """Create and configure the Flask application instance."""
     app_config = config or AppConfig.from_env()
-    init_db(
-        app_config.db_path,
-        initial_preferences={
-            "max_output_tokens": str(app_config.max_output_tokens),
-            "top_k": str(app_config.default_top_k),
-        },
-    )
+    init_db(app_config.db_path, config=app_config)
 
     app = Flask(
         __name__,

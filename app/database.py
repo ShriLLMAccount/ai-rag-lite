@@ -6,6 +6,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 SCHEMA_VERSION = 1
 
@@ -201,6 +202,7 @@ DEFAULT_PREFERENCES = {
 def init_db(
     db_path: Path | str,
     *,
+    config: Any = None,
     initial_preferences: dict[str, str] | None = None,
 ) -> None:
     """Initialize database schema idempotently and ensure FTS5 support."""
@@ -222,20 +224,25 @@ def init_db(
         if current_version < 1:
             for statement in _SCHEMA_V1_STATEMENTS:
                 conn.execute(statement)
-            now = utc_now_iso()
-            seed_prefs = dict(DEFAULT_PREFERENCES)
-            if initial_preferences:
-                for k, v in initial_preferences.items():
-                    if k in DEFAULT_PREFERENCES and v is not None:
-                        seed_prefs[k] = str(v)
-            for key, value in seed_prefs.items():
-                conn.execute(
-                    "INSERT OR IGNORE INTO preferences(key, value, updated_at) VALUES (?, ?, ?)",
-                    (key, value, now),
-                )
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                (1, now),
+                (1, utc_now_iso()),
+            )
+
+        now = utc_now_iso()
+        seed_prefs = dict(DEFAULT_PREFERENCES)
+        if config is not None and hasattr(config, "get_initial_preferences"):
+            seed_prefs.update(config.get_initial_preferences())
+
+        if initial_preferences:
+            for k, v in initial_preferences.items():
+                if k in DEFAULT_PREFERENCES and v is not None:
+                    seed_prefs[k] = str(v)
+
+        for key, value in seed_prefs.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO preferences(key, value, updated_at) VALUES (?, ?, ?)",
+                (key, value, now),
             )
         conn.execute("COMMIT")
     except FTS5UnavailableError:

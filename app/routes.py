@@ -37,7 +37,10 @@ from app.database import get_all_preferences, set_preference, utc_now_iso
 from app.providers.base import InferenceRequest, ProviderError
 from app.services.context_builder import build_rag_context
 from app.services.conversations import (
+    ConversationNotFoundError,
+    SourceConflictError,
     add_message,
+    count_messages,
     create_conversation,
     delete_conversation,
     get_conversation,
@@ -180,12 +183,16 @@ def index():
     active_conv_id = _parse_int_opt(request.args.get("conversation_id"))
     active_conv = None
     messages = []
+    total_messages = 0
+    omitted_messages = 0
     if active_conv_id is not None:
         active_conv = get_conversation(conn, session.user_id, active_conv_id)
     if active_conv is None and conversations:
         active_conv = conversations[0]
     if active_conv is not None:
         messages = get_messages(conn, session.user_id, active_conv.id)
+        total_messages = count_messages(conn, session.user_id, active_conv.id)
+        omitted_messages = max(0, total_messages - len(messages))
 
     selected_provider_name = prefs.get("provider", "mock")
     provider_statuses = registry.statuses()
@@ -203,6 +210,8 @@ def index():
         conversations=conversations,
         active_conv=active_conv,
         messages=messages,
+        total_messages=total_messages,
+        omitted_messages=omitted_messages,
         documents=documents,
         prefs=prefs,
         provider_statuses=provider_statuses,
@@ -263,9 +272,13 @@ def api_get_conversation(conv_id: int):
     if conv is None:
         return jsonify({"error": "Conversation not found."}), 404
     msgs = get_messages(g.db, g.session.user_id, conv_id)
+    total_messages = count_messages(g.db, g.session.user_id, conv_id)
+    omitted_messages = max(0, total_messages - len(msgs))
     return jsonify({
         "conversation": asdict(conv),
         "messages": [_serialize_message(m) for m in msgs],
+        "total_messages": total_messages,
+        "omitted_messages": omitted_messages,
     })
 
 
@@ -601,6 +614,33 @@ def api_inference_confirm():
     if record.user_id != session.user_id:
         return jsonify({"error": "Preview belongs to a different user."}), 403
 
+    if requested_provider_name and requested_provider_name != record.provider:
+        return jsonify({
+            "error": (
+                "Confirmed provider does not match the previewed provider. "
+                "Generate a fresh preview before confirming."
+            )
+        }), 409
+
+    current_provider_name = prefs.get("provider", "mock")
+    if current_provider_name != record.provider:
+        return jsonify({
+            "error": (
+                "Inference provider setting changed after preview. "
+                "Generate a fresh preview before confirming."
+            )
+        }), 409
+
+    current_max_tokens = _parse_int_opt(prefs.get("max_output_tokens"), cfg.max_output_tokens) or cfg.max_output_tokens
+    current_max_tokens = max(32, min(current_max_tokens, MAX_ALLOWED_OUTPUT_TOKENS))
+    if current_max_tokens != record.max_output_tokens:
+        return jsonify({
+            "error": (
+                "Output token limit setting changed after preview. "
+                "Generate a fresh preview before confirming."
+            )
+        }), 409
+
     conv_id = record.conversation_id
     if get_conversation(conn, session.user_id, conv_id) is None:
         return jsonify({"error": "Conversation not found."}), 404
@@ -707,16 +747,21 @@ def api_inference_confirm():
         )
     except ProviderError as exc:
         err_msg = exc.user_message
-        add_message(
-            conn,
-            user_id=session.user_id,
-            conversation_id=conv_id,
-            role="assistant",
-            mode="error",
-            content=err_msg,
-            provider=p_status.name,
-            model=p_status.model,
-        )
+        try:
+            add_message(
+                conn,
+                user_id=session.user_id,
+                conversation_id=conv_id,
+                role="assistant",
+                mode="error",
+                content=err_msg,
+                provider=p_status.name,
+                model=p_status.model,
+            )
+        except ConversationNotFoundError:
+            return jsonify({
+                "error": "Conversation was deleted while generating the answer. The result was discarded."
+            }), 404
         return jsonify({"error": err_msg}), 502
     finally:
         inf_lock.release()
@@ -725,23 +770,46 @@ def api_inference_confirm():
     raw_cited = tuple(dict.fromkeys(_CITATION_RE.findall(response.text)))
     unsupported_citations = [lbl for lbl in raw_cited if lbl not in allowed_labels]
     answer_text = response.text
+
+    warnings: list[str] = []
+    truncation_warning = ""
+    if response.truncated:
+        trunc_reason = response.finish_reason or "MAX_TOKENS"
+        truncation_warning = (
+            f"Warning: This response was truncated ({trunc_reason}) and may be incomplete. "
+            "Consider increasing max_output_tokens in Settings or narrowing your question."
+        )
+        warnings.append(truncation_warning)
+
     citation_warning = ""
     if unsupported_citations:
         joined = ", ".join(f"[{lbl}]" for lbl in unsupported_citations)
         citation_warning = f"Warning: This response contains unsupported citation label(s): {joined}."
-        answer_text = f"{answer_text}\n\n[{citation_warning}]"
+        warnings.append(citation_warning)
 
-    msg_id = add_message(
-        conn,
-        user_id=session.user_id,
-        conversation_id=conv_id,
-        role="assistant",
-        mode="ai_answer",
-        content=answer_text,
-        provider=response.provider,
-        model=response.model,
-        sources=revalidated,
-    )
+    if warnings:
+        warning_block = "\n\n" + "\n".join(f"[{w}]" for w in warnings)
+        answer_text = f"{answer_text}{warning_block}"
+
+    try:
+        msg_id = add_message(
+            conn,
+            user_id=session.user_id,
+            conversation_id=conv_id,
+            role="assistant",
+            mode="ai_answer",
+            content=answer_text,
+            provider=response.provider,
+            model=response.model,
+            sources=revalidated,
+            verify_sources=True,
+        )
+    except ConversationNotFoundError:
+        return jsonify({
+            "error": "Conversation was deleted while generating the answer. The result was discarded."
+        }), 404
+    except SourceConflictError as exc:
+        return jsonify({"error": str(exc)}), 409
 
     payload: dict = {
         "message_id": msg_id,
@@ -751,8 +819,13 @@ def api_inference_confirm():
         "model": response.model,
         "cited_labels": [lbl for lbl in raw_cited if lbl in allowed_labels],
         "unsupported_citations": unsupported_citations,
+        "truncated": bool(response.truncated),
         "sources": [_serialize_chunk(c) for c in revalidated],
     }
+    if response.finish_reason:
+        payload["finish_reason"] = response.finish_reason
+    if truncation_warning:
+        payload["truncation_warning"] = truncation_warning
     if citation_warning:
         payload["citation_warning"] = citation_warning
     return jsonify(payload)

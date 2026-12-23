@@ -29,7 +29,7 @@ def main() -> int:
 
     try:
         config = AppConfig.from_env()
-        init_db(config.db_path)
+        init_db(config.db_path, config=config)
     except (FTS5UnavailableError, DatabaseError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

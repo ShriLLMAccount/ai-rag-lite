@@ -56,6 +56,8 @@ class InferenceResponse:
     provider: str
     model: str
     cited_labels: tuple[str, ...] = ()
+    finish_reason: str | None = None
+    truncated: bool = False
 
 
 @dataclass(frozen=True)

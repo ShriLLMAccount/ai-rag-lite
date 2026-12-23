@@ -139,6 +139,16 @@ class AppConfig:
     max_provider_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES
     testing: bool = False
 
+    def get_initial_preferences(self) -> dict[str, str]:
+        return {
+            "provider": "mock",
+            "external_inference_enabled": "0",
+            "top_k": str(self.default_top_k),
+            "theme": "light",
+            "max_output_tokens": str(self.max_output_tokens),
+        }
+
+
     @classmethod
     def from_env(
         cls,

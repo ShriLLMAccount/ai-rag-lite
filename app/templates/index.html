@@ -87,6 +87,11 @@
     <div id="global-error" class="alert alert-error hidden" role="alert"></div>
 
     <section id="messages-container" class="messages" aria-live="polite" data-conv-id="{{ active_conv.id if active_conv else '' }}" data-provider="{{ prefs.get('provider', 'mock') }}">
+      {% if omitted_messages and omitted_messages > 0 %}
+        <div class="alert alert-info history-notice" role="status">
+          Showing the newest {{ messages|length }} of {{ total_messages }} messages ({{ omitted_messages }} older message{{ 's' if omitted_messages != 1 else '' }} omitted from display).
+        </div>
+      {% endif %}
       {% if messages %}
         {% for msg in messages %}
           <article class="message message-{{ msg.role }} message-mode-{{ msg.mode }}">
