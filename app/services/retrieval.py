@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -16,7 +17,7 @@ _STOP_WORDS = frozenset(
         "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for",
         "from", "how", "in", "is", "it", "of", "on", "or", "that", "the",
         "this", "to", "was", "what", "when", "where", "which", "who", "why",
-        "will", "with",
+        "will", "with", "can", "could", "would", "should", "please", "all", "my", "i", "me", "you",
     }
 )
 _MAX_QUERY_TERMS = 24
@@ -52,7 +53,7 @@ def build_safe_fts_query(raw_query: str) -> str | None:
     """Convert arbitrary user input into a bounded, safe FTS5 MATCH expression."""
     if not raw_query:
         return None
-    bounded = raw_query[:MAX_QUESTION_CHARS]
+    bounded = unicodedata.normalize("NFC", raw_query[:MAX_QUESTION_CHARS])
     raw_tokens = _TOKEN_RE.findall(bounded.lower())
     if not raw_tokens:
         return None
@@ -68,20 +69,20 @@ def build_safe_fts_query(raw_query: str) -> str | None:
             continue
         seen.add(token)
         filtered.append(token)
-        if len(filtered) >= _MAX_QUERY_TERMS:
-            break
+    # Keep both the topic and the final question within the term budget.
+    if len(filtered) > _MAX_QUERY_TERMS:
+        half = _MAX_QUERY_TERMS // 2
+        filtered = filtered[:half] + filtered[-half:]
 
-    # Fall back to non-reserved tokens if the query consisted solely of stop words.
-    if not filtered:
-        for token in raw_tokens:
-            if len(token) > _MAX_TERM_LENGTH:
-                token = token[:_MAX_TERM_LENGTH]
-            if token in _FTS_RESERVED or token in seen:
+    # Conservative English number variants, without changing the stored tokenizer.
+    for term in tuple(filtered):
+        if len(term) >= 4 and term.isascii() and term.isalpha():
+            if term.endswith(("ss", "is", "us")):
                 continue
-            seen.add(token)
-            filtered.append(token)
-            if len(filtered) >= _MAX_QUERY_TERMS:
-                break
+            variant = term[:-1] if term.endswith("s") else term + "s"
+            if variant not in seen:
+                filtered.append(variant)
+                seen.add(variant)
 
     if not filtered:
         return None
@@ -103,47 +104,35 @@ def retrieve_chunks(
         return []
 
     bounded_k = max(1, min(int(top_k), MAX_TOP_K))
-    if document_id is not None:
-        rows = conn.execute(
-            """
-            SELECT
-                dc.id AS chunk_id,
-                dc.document_id AS document_id,
-                d.title AS document_title,
-                dc.chunk_index AS chunk_index,
-                dc.content AS content,
-                bm25(chunks_fts) AS rank_score
-            FROM chunks_fts
-            JOIN document_chunks dc ON dc.id = chunks_fts.rowid
-            JOIN documents d ON d.id = dc.document_id
-            WHERE chunks_fts MATCH ? AND dc.document_id = ?
-            ORDER BY rank_score ASC, dc.document_id ASC, dc.chunk_index ASC
-            LIMIT ?
-            """,
-            (safe_query, int(document_id), bounded_k),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT
-                dc.id AS chunk_id,
-                dc.document_id AS document_id,
-                d.title AS document_title,
-                dc.chunk_index AS chunk_index,
-                dc.content AS content,
-                bm25(chunks_fts) AS rank_score
-            FROM chunks_fts
-            JOIN document_chunks dc ON dc.id = chunks_fts.rowid
-            JOIN documents d ON d.id = dc.document_id
-            WHERE chunks_fts MATCH ?
-            ORDER BY rank_score ASC, dc.document_id ASC, dc.chunk_index ASC
-            LIMIT ?
-            """,
-            (safe_query, bounded_k),
-        ).fetchall()
-
+    # Sort IDs and scores only. Stream excerpts until k distinct hits, even
+    # when many legacy copies occupy the first ranks.
+    scope = "AND dc.document_id = ?" if document_id is not None else ""
+    args = (safe_query, document_id) if scope else (safe_query,)
+    rows = conn.execute(
+        f"""
+        SELECT dc.id AS chunk_id, bm25(chunks_fts) AS rank_score
+        FROM chunks_fts JOIN document_chunks dc ON dc.id = chunks_fts.rowid
+        WHERE chunks_fts MATCH ? {scope}
+        ORDER BY rank_score, dc.document_id, dc.chunk_index
+        """, args,
+    )
     results: list[RetrievedChunk] = []
-    for idx, row in enumerate(rows, start=1):
+    seen = set()
+    representatives = {}
+    for match in rows:
+        row = conn.execute(
+            """SELECT dc.id AS chunk_id, dc.document_id, d.title AS document_title, d.sha256,
+                      dc.chunk_index, dc.content
+               FROM document_chunks dc JOIN documents d ON d.id=dc.document_id
+               WHERE dc.id=?""", (match["chunk_id"],),
+        ).fetchone()
+        if row is None or row["content"] in seen:
+            continue
+        # Older databases may contain the same file with different chunk boundaries.
+        if representatives.setdefault(row["sha256"], row["document_id"]) != row["document_id"]:
+            continue
+        seen.add(row["content"])
+        idx = len(results) + 1
         results.append(
             RetrievedChunk(
                 source_label=f"S{idx}",
@@ -152,9 +141,11 @@ def retrieve_chunks(
                 chunk_id=int(row["chunk_id"]),
                 chunk_index=int(row["chunk_index"]),
                 excerpt=str(row["content"]),
-                rank_score=float(row["rank_score"]),
+                rank_score=float(match["rank_score"]),
             )
         )
+        if idx == bounded_k:
+            break
     return results
 
 

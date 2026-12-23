@@ -615,6 +615,7 @@ textarea {
 
 .dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
   margin-top: 1rem;
@@ -694,4 +695,40 @@ textarea {
     height: auto;
     min-height: 60vh;
   }
+}
+
+/* Library navigation and reading controls */
+:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
+[data-theme="dark"] { color-scheme: dark; }
+.browse, .pager, .header-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.browse input[type=search] {
+  min-width: 0; flex: 1; padding: .48rem; background: var(--bg);
+  color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+}
+.pager { width: 100%; justify-content: space-between; margin: .25rem 0; }
+.pager, .icon-btn { font-size: .78rem; }
+.icon-btn { min-height: 30px; }
+.icon-btn:not(.delete-doc-btn,.delete-conv-btn):hover { background: var(--surface-alt); color: var(--text); }
+.icon-btn:disabled { opacity: .45; cursor: default; }
+.delete-doc-btn, .delete-conv-btn { font-size: 1.25rem; }
+.inspect { background: none; border: 0; color: var(--text); text-align: left; cursor: pointer; max-width: 100%; padding: 0; }
+.inspect:hover { text-decoration: underline; }
+.main-panel, .main-header > *, .nav-link, .doc-meta, .composer textarea { min-width: 0; }
+.main-header, .pending-bar, .settings-header, .message-header, .source-head { flex-wrap: wrap; }
+.message, .main-header, .preview-dialog, .status-msg, .settings-page { overflow-wrap: anywhere; }
+.message { width: min(100%, 56rem); align-self: center; flex: none; }
+.message-user { background: var(--surface-alt); }
+.copy { margin-left: auto; order: 2; }
+.messages { overflow-anchor: none; }
+.sidebar { overflow-y: auto; }
+.sidebar-section { min-height: 10rem; }
+@media (max-width: 760px) {
+  .sidebar-section { flex: none; overflow: visible; }
+  .sidebar { max-height: 34dvh; }
+  .main-panel { height: 90dvh; overflow-y: auto; }
+  .messages { min-height: 12rem; padding: .65rem; }
+  .main-header, .composer, .pending-bar { padding: .65rem; gap: .5rem; }
+  .info-grid { grid-template-columns: 1fr; }
+  .icon-btn { min-height: 36px; }
+  .compact-select { max-width: 65vw; }
 }

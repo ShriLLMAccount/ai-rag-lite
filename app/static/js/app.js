@@ -4,6 +4,12 @@
   const csrfMeta = document.querySelector('meta[name="csrf-token"]');
   const csrfToken = csrfMeta ? csrfMeta.content : "";
 
+  async function apiFetch(url, options) {
+    const response = await fetch(url, options);
+    if (response.status === 401) window.location.assign("/login");
+    return response;
+  }
+
   function headers(isJson) {
     const h = { "X-CSRF-Token": csrfToken };
     if (isJson) h["Content-Type"] = "application/json";
@@ -35,6 +41,7 @@
 
     const article = makeEl("article", `message message-${role} message-mode-${mode}`);
     const header = makeEl("div", "message-header");
+    header.appendChild(makeEl("button", "icon-btn copy", "Copy"));
     let roleLabel = "You";
     if (role !== "user") {
       if (mode === "offline_search") roleLabel = "Offline search";
@@ -95,7 +102,7 @@
           max_output_tokens: Number(document.getElementById("max-tokens-input").value),
           theme: document.getElementById("theme-select").value,
         };
-        const resp = await fetch("/api/settings", {
+        const resp = await apiFetch("/api/settings", {
           method: "POST",
           headers: headers(true),
           body: JSON.stringify(payload),
@@ -157,36 +164,152 @@
     });
   }
 
+  const byId = id => document.getElementById(id);
+  document.querySelectorAll(".browse").forEach(form => {
+    const field = form.querySelector("input[type=search]");
+    form.querySelector(".clear-filter")?.addEventListener("click", () => {
+      field.value = "";
+      form.requestSubmit();
+    });
+    form.addEventListener("submit", () => {
+      form.querySelector(".pager span").textContent = "Loading…";
+    });
+  });
+
+  async function requestData(url, options) {
+    const response = await apiFetch(url, options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Request failed.");
+    return data;
+  }
+
+  function bindRename(button) {
+    button.addEventListener("click", async () => {
+      const title = prompt("Conversation title", button.previousElementSibling.textContent);
+      if (title === null) return;
+      try {
+        await requestData("/api/conversations/" + button.dataset.id, {
+          method: "PATCH", headers: headers(true), body: JSON.stringify({title}),
+        });
+        window.location.reload();
+      } catch (error) { showGlobalError(error.message); }
+    });
+  }
+  document.querySelectorAll(".rename").forEach(bindRename);
+
+  const inspection = byId("inspection");
+  let inspectionId;
+  let inspectionPage;
+  let inspectionEpoch = 0;
+  async function inspect(page) {
+    const epoch = ++inspectionEpoch;
+    const body = byId("file-text");
+    byId("purge").disabled = byId("file-prev").disabled = byId("file-next").disabled = true;
+    byId("file-meta").textContent = "";
+    byId("file-title").textContent = "Document";
+    body.textContent = "Loading…";
+    if (!inspection.open) inspection.showModal();
+    try {
+      const data = await requestData("/api/documents/" + inspectionId + "?page=" + page);
+      if (epoch !== inspectionEpoch || !inspection.open) return;
+      inspectionPage = page;
+      byId("purge").disabled = false;
+      const doc = data.document;
+      byId("file-title").textContent = doc.title + " · #" + doc.id;
+      byId("file-meta").textContent = [doc.original_name, doc.byte_size + " bytes",
+        doc.created_at, doc.chunk_count + " chunks", "Page " + page].join(" · ");
+      body.textContent = data.text;
+      body.scrollTop = 0;
+      byId("file-prev").disabled = page === 1;
+      byId("file-next").disabled = !data.has_more;
+    } catch (error) {
+      if (epoch === inspectionEpoch) body.textContent = error.message;
+    }
+  }
+  document.querySelectorAll(".inspect").forEach(button => {
+    button.addEventListener("click", () => {
+      inspectionId = button.dataset.id;
+      inspect(1);
+    });
+  });
+  byId("file-prev").addEventListener("click", () => inspect(inspectionPage - 1));
+  byId("file-next").addEventListener("click", () => inspect(inspectionPage + 1));
+
+  messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  byId("latest").addEventListener("click", () => {
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  });
+  messagesContainer.addEventListener("click", async event => {
+    const button = event.target.closest(".copy");
+    if (!button) return;
+    try {
+      await navigator.clipboard.writeText(button.closest("article").querySelector(".message-body").textContent);
+      button.textContent = "Copied";
+      setTimeout(() => { button.textContent = "Copy"; }, 1500);
+    } catch {
+      showGlobalError("Clipboard unavailable. Select and copy the text manually.");
+    }
+  });
+  const older = byId("older");
+  older?.addEventListener("click", async () => {
+    if (older.disabled) return;
+    older.disabled = true;
+    older.textContent = "Loading…";
+    try {
+      const data = await requestData("/api/conversations/" + activeConvId + "?before=" + older.dataset.before);
+      const fragment = document.createDocumentFragment();
+      for (const msg of data.messages) appendMessage(fragment, msg);
+      const notice = older.parentElement;
+      const anchor = notice.nextElementSibling;
+      const top = anchor.getBoundingClientRect().top;
+      notice.after(fragment);
+      if (!data.omitted_messages) notice.remove();
+      else {
+        older.dataset.before = data.messages[0].id;
+        older.nextElementSibling.textContent = data.omitted_messages + " older messages";
+      }
+      messagesContainer.scrollTop += anchor.getBoundingClientRect().top - top;
+    } catch (error) { showGlobalError(error.message); }
+    finally {
+      older.disabled = false;
+      older.textContent = "Load older messages";
+    }
+  });
+
   const newConvBtn = document.getElementById("new-conv-btn");
   if (newConvBtn) {
     newConvBtn.addEventListener("click", async () => {
+      if (newConvBtn.disabled) return;
+      newConvBtn.disabled = true;
       invalidatePendingPreview();
       showGlobalError("");
       try {
-        const resp = await fetch("/api/conversations", {
+        const resp = await apiFetch("/api/conversations", {
           method: "POST",
           headers: headers(true),
           body: JSON.stringify({ title: "New conversation" }),
         });
         const data = await resp.json();
         if (!resp.ok) {
+          newConvBtn.disabled = false;
           showGlobalError(data.error || "Could not create conversation.");
           return;
         }
         window.location.href = `/?conversation_id=${encodeURIComponent(data.conversation.id)}`;
       } catch (_err) {
+        newConvBtn.disabled = false;
         showGlobalError("Network error while creating conversation.");
       }
     });
   }
 
-  document.querySelectorAll(".delete-conv-btn").forEach((btn) => {
+  function bindChatDelete(btn) {
     btn.addEventListener("click", async () => {
-      invalidatePendingPreview();
       const id = btn.dataset.convId;
       if (!confirm("Delete this conversation?")) return;
+      invalidatePendingPreview();
       try {
-        const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+        const resp = await apiFetch(`/api/conversations/${encodeURIComponent(id)}`, {
           method: "DELETE",
           headers: headers(false),
         });
@@ -195,12 +318,14 @@
           showGlobalError(data.error || "Failed to delete conversation.");
           return;
         }
-        window.location.href = "/";
+        if (Number(id) === activeConvId) window.location.href = "/";
+        else window.location.reload();
       } catch (_err) {
         showGlobalError("Network error while deleting conversation.");
       }
     });
-  });
+  }
+  document.querySelectorAll(".delete-conv-btn").forEach(bindChatDelete);
 
   const uploadForm = document.getElementById("upload-form");
   if (uploadForm) {
@@ -219,7 +344,7 @@
       formData.append("file", fileInput.files[0]);
 
       try {
-        const resp = await fetch("/api/documents", {
+        const resp = await apiFetch("/api/documents", {
           method: "POST",
           headers: headers(false),
           body: formData,
@@ -242,27 +367,27 @@
     });
   }
 
-  document.querySelectorAll(".delete-doc-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      invalidatePendingPreview();
-      const id = btn.dataset.docId;
-      if (!confirm("Delete this document and remove it from the search index?\n\nNote: Previously saved conversation excerpts and generated answers referencing this document may remain in your conversation history.")) return;
-      try {
-        const resp = await fetch(`/api/documents/${encodeURIComponent(id)}`, {
-          method: "DELETE",
-          headers: headers(false),
-        });
-        if (!resp.ok) {
-          const data = await resp.json();
-          showGlobalError(data.error || "Failed to delete document.");
-          return;
-        }
-        window.location.reload();
-      } catch (_err) {
-        showGlobalError("Network error while deleting document.");
-      }
-    });
+  async function removeDocument(id, purge) {
+    const notice = purge
+      ? "Delete document #" + id + " and remove all linked source cards (excerpts and metadata) across conversations? Questions and generated answers remain. This cannot guarantee forensic erasure."
+      : "Delete document #" + id + " and remove it from the search index? Previously saved conversation excerpts and generated answers may remain in history. To remove linked excerpts too, cancel and open the document title.";
+    if (!confirm(notice)) return;
+    invalidatePendingPreview();
+    try {
+      await requestData("/api/documents/" + id, {
+        method: "DELETE", headers: headers(true),
+        body: JSON.stringify({purge_excerpts: purge, confirmed: purge}),
+      });
+      window.location.reload();
+    } catch (error) {
+      if (inspection.open) inspection.close();
+      showGlobalError(error.message);
+    }
+  }
+  document.querySelectorAll(".delete-doc-btn").forEach(btn => {
+    btn.addEventListener("click", () => removeDocument(btn.dataset.docId, false));
   });
+  byId("purge").addEventListener("click", () => removeDocument(inspectionId, true));
 
   const pendingBar = document.getElementById("pending-action-bar");
   const pendingSummary = document.getElementById("pending-summary");
@@ -299,7 +424,7 @@
       };
 
       try {
-        const resp = await fetch("/api/search", {
+        const resp = await apiFetch("/api/search", {
           method: "POST",
           headers: headers(true),
           body: JSON.stringify(payload),
@@ -312,7 +437,40 @@
         }
 
         if (data.conversation) {
+          const firstChat = !activeConvId;
           activeConvId = data.conversation.id;
+          if (window.history) {
+            const address = new URL(window.location.href);
+            address.searchParams.set("conversation_id", activeConvId);
+            window.history.replaceState(null, "", address);
+            const link = document.querySelector(".nav-item.active a");
+            if (link) link.textContent = data.conversation.title;
+            if (firstChat) {
+              const row = makeEl("li", "nav-item active");
+              const chat = makeEl("a", "nav-link", data.conversation.title);
+              chat.href = address.href;
+              row.appendChild(chat);
+              const rename = makeEl("button", "icon-btn rename", "Edit");
+              rename.dataset.id = activeConvId;
+              bindRename(rename);
+              row.appendChild(rename);
+              const remove = makeEl("button", "icon-btn delete-conv-btn", "×");
+              remove.dataset.convId = activeConvId;
+              remove.setAttribute("aria-label", "Delete conversation");
+              bindChatDelete(remove);
+              row.appendChild(remove);
+              byId("chat-page").textContent = "1 found · 1/1";
+              byId("conv-list").replaceChildren(row);
+              byId("chat-count").textContent = "1";
+              document.querySelectorAll(".browse").forEach(form => {
+                const hidden = makeEl("input");
+                hidden.type = "hidden";
+                hidden.name = "conversation_id";
+                hidden.value = activeConvId;
+                form.appendChild(hidden);
+              });
+            }
+          }
           messagesContainer.dataset.convId = String(activeConvId);
           const titleEl = document.getElementById("active-conv-title");
           if (titleEl) titleEl.textContent = data.conversation.title;
@@ -326,7 +484,7 @@
           sources: data.sources,
         });
 
-        questionInput.value = "";
+        if (questionInput.value.trim() === question) questionInput.value = "";
 
         if (data.sources && data.sources.length > 0) {
           pendingInference = {
@@ -374,7 +532,7 @@
       const reqId = ++activePreviewRequestId;
 
       try {
-        const resp = await fetch("/api/inference/preview", {
+        const resp = await apiFetch("/api/inference/preview", {
           method: "POST",
           headers: headers(true),
           signal: activePreviewController.signal,
@@ -399,7 +557,9 @@
         if (p.dropped_sources > 0) {
           lines.push(`(${p.dropped_sources} previously selected excerpt(s) were deleted and excluded.)\n`);
         }
-        lines.push("Excerpts to transmit:");
+        if (p.system_instruction) lines.push("System instructions:", p.system_instruction, "");
+        if (p.max_output_tokens) lines.push("Output token limit: " + p.max_output_tokens, "");
+        lines.push(p.is_external ? "Excerpts to transmit:" : "Local excerpts:");
         for (const ex of p.excerpts) {
           lines.push(`\n[${ex.source_label}]\n${ex.excerpt}`);
         }
@@ -454,7 +614,7 @@
       };
 
       try {
-        const resp = await fetch("/api/inference/confirm", {
+        const resp = await apiFetch("/api/inference/confirm", {
           method: "POST",
           headers: headers(true),
           body: JSON.stringify(payload),
@@ -465,7 +625,7 @@
         previewConfirm.dataset.previewId = "";
         if (!resp.ok) {
           showGlobalError(data.error || "Inference request failed.");
-          appendMessage(messagesContainer, {
+          if (data.message_id) appendMessage(messagesContainer, {
             role: "assistant",
             mode: "error",
             content: data.error || "Inference request failed.",

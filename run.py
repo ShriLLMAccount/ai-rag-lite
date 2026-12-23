@@ -30,6 +30,7 @@ def main() -> int:
             host=config.host,
             port=config.port,
             threads=4,
+            max_request_body_size=app.config["MAX_CONTENT_LENGTH"],
             ident="ai-rag-lite",
         )
     except KeyboardInterrupt:

@@ -6,9 +6,10 @@ A lightweight, self-hosted Retrieval-Augmented Generation (RAG) web application 
 - **Privacy-by-default**: External AI inference is disabled by default even if an API key is configured. Every inference request shows an exact preview of the question and excerpts before you confirm transmission.
 - **Minimal stack**: Python 3.11+, Flask, Jinja2, Waitress, SQLite FTS5, and minimal vanilla JavaScript. No Node.js build step, no vector database, no PyTorch/GPU, no Docker required.
 
-## Features (Phase 1 — Functional MVP)
+## Features
 
 - Single-user authentication with salted `scrypt` password hashing, server-side expiring sessions, CSRF protection, `HttpOnly`/`SameSite=Lax` cookies, login throttling, and trusted host validation.
+- Filter and page through documents and conversations, inspect documents, rename chats and load older messages.
 - Persistent SQLite storage for conversations, messages, documents, ordered chunks, FTS5 search index, source citations, and non-sensitive preferences.
 - Transactional document upload (`.txt`, `.md`, UTF-8, up to 1 MiB) and atomic deletion removing chunks and FTS5 entries together.
 - Deterministic overlapping chunking (~1,200 chars, ~150 overlap) and safe FTS5 BM25 retrieval with optional document-specific filtering.
@@ -44,9 +45,11 @@ app/
 scripts/
   init_owner.py             CLI owner account initialization / password reset
   benchmark.py              Repeatable RSS/latency benchmark on synthetic data
+  evaluate.py               Labeled synthetic retrieval evaluation
+  scale_check.py            Linux loopback server workload
 tests/                      pytest suite (external network blocked)
 docs/
-  STATUS.md                 Phase 1 milestone status for session handoff
+  STATUS.md                 Current verification and session handoff
   ARCHITECTURE_AND_SECURITY.md
 ```
 
@@ -111,6 +114,16 @@ By default it binds strictly to `http://127.0.0.1:8080` with debug mode and auto
 3. Ask a question to run local SQLite FTS5 + BM25 retrieval and inspect source excerpts.
 4. Optionally click **Preview & Generate AI Answer** using the built-in `mock` provider to test the citation workflow offline.
 
+### Managing a library
+
+Use **Find** to filter by document title, filename or conversation title. Each list shows 20 items per page. Use **Previous** and **Next** for older items. The scope selector contains the current document page. **All documents** searches the whole library even when the sidebar is filtered. Filter terms can appear in local browser history.
+
+Open a document title for file information and a paged text preview. Identical uploads are refused with the matching title and ID. Different contents can share a filename. The ID distinguishes those records. Use **Edit** to rename a conversation. The newest 200 messages load first. Scroll up to load earlier messages, or use **Latest** to return to the end.
+
+**Deletion and retention.** The × action deletes the document and its searchable chunks. Saved source excerpts, questions and answers remain. To remove linked source cards as well, open the document title and choose **Delete file + linked excerpts** before deleting the document. This requires confirmation. Questions, answers and unrelated history remain. Neither option guarantees forensic erasure.
+
+**Checking answers.** Expand Sources to compare claims with excerpts. Missing and unknown citation labels and token truncation produce persistent warnings. A matching label does not establish factual correctness. Keyword search can return unrelated excerpts or miss paraphrases.
+
 ## Optional Gemini Configuration
 
 Copy `.env.example` to `.env` (gitignored) or export variables in your shell:
@@ -119,6 +132,8 @@ Copy `.env.example` to `.env` (gitignored) or export variables in your shell:
 export GEMINI_API_KEY="your-key-here"
 export GEMINI_MODEL="gemini-2.5-flash"
 ```
+
+The model identifier above is illustrative. Verify availability for your account before live testing. Output limits are seeded on first initialization and can be changed in Settings.
 
 1. Start `python run.py`.
 2. Open **Settings**, select **Google Gemini API**, and check **Allow external AI inference**.
@@ -149,6 +164,15 @@ Run the repeatable performance benchmark (uses a temporary database, 20 syntheti
 ```bash
 .venv/bin/python scripts/benchmark.py
 ```
+
+With a recent Node runtime on PATH, pytest also executes the workspace event tests. Without Node this test is skipped. Node is optional for running the application.
+
+```bash
+python scripts/evaluate.py --compare
+python scripts/scale_check.py  # Linux only, starts a disposable loopback server
+```
+
+See [retrieval evaluation](docs/RETRIEVAL_EVALUATION.md) for expected evidence, measurements and limitations.
 
 ## Security Considerations & Limitations
 

@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 
 from app.config import ALLOWED_EXTENSIONS, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, MAX_UPLOAD_BYTES
@@ -17,6 +18,10 @@ _DISPLAY_NAME_RE = re.compile(r"[^\w.\- ]+", re.UNICODE)
 
 class DocumentValidationError(ValueError):
     """Raised when an uploaded document fails validation."""
+
+
+class DuplicateDocumentError(DocumentValidationError):
+    """Identical bytes are already stored."""
 
 
 @dataclass(frozen=True)
@@ -78,7 +83,7 @@ def validate_document_upload(
         raise DocumentValidationError("Binary files are not supported.")
 
     try:
-        text = raw_bytes.decode("utf-8")
+        text = unicodedata.normalize("NFC", raw_bytes.decode("utf-8-sig"))
     except UnicodeDecodeError as exc:
         raise DocumentValidationError("File must be valid UTF-8 encoded text.") from exc
 
@@ -116,6 +121,13 @@ def ingest_document(
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        existing = conn.execute(
+            "SELECT id, title FROM documents WHERE sha256 = ? ORDER BY id LIMIT 1", (digest,)
+        ).fetchone()
+        if existing:
+            raise DuplicateDocumentError(
+                f"Identical content already exists in {existing['title']} (#{existing['id']})."
+            )
         cursor = conn.execute(
             """
             INSERT INTO documents(title, original_name, file_ext, byte_size, sha256, content, chunk_count, created_at)
@@ -157,7 +169,7 @@ def ingest_document(
     )
 
 
-def list_documents(conn: sqlite3.Connection, *, limit: int = 100, offset: int = 0) -> list[DocumentSummary]:
+def list_documents(conn: sqlite3.Connection, *, limit: int = 100, offset: int = 0, query: str = "") -> list[DocumentSummary]:
     """List documents without loading full document text into memory."""
     bounded_limit = max(1, min(limit, 500))
     bounded_offset = max(0, offset)
@@ -165,10 +177,11 @@ def list_documents(conn: sqlite3.Connection, *, limit: int = 100, offset: int = 
         """
         SELECT id, title, original_name, file_ext, byte_size, chunk_count, created_at
         FROM documents
+        WHERE ? = '' OR instr(casefold(title), ?) OR instr(casefold(original_name), ?)
         ORDER BY created_at DESC, id DESC
         LIMIT ? OFFSET ?
         """,
-        (bounded_limit, bounded_offset),
+        (query, query, query, bounded_limit, bounded_offset),
     ).fetchall()
     return [
         DocumentSummary(
@@ -206,7 +219,7 @@ def get_document_summary(conn: sqlite3.Connection, document_id: int) -> Document
     )
 
 
-def delete_document(conn: sqlite3.Connection, document_id: int) -> bool:
+def delete_document(conn: sqlite3.Connection, document_id: int, *, purge_excerpts: bool = False) -> bool:
     """Atomically remove a document, its chunks, and its FTS5 search entries."""
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -226,6 +239,8 @@ def delete_document(conn: sqlite3.Connection, document_id: int) -> bool:
                 (int(row["id"]), str(row["content"])),
             )
 
+        if purge_excerpts:
+            conn.execute("DELETE FROM message_sources WHERE document_id = ?", (document_id,))
         conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
         conn.execute("COMMIT")
         return True

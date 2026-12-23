@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import sqlite3
 from collections import deque
 
 from flask import Flask, abort, g, jsonify, request
@@ -78,6 +79,16 @@ def create_app(
         if not request.path.startswith("/static/"):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
+
+    @app.errorhandler(sqlite3.Error)
+    def _database_error(exc):
+        if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return jsonify(error="Database busy. Please retry shortly."), 503, {"Retry-After": "1"}
+        return jsonify(error="Database operation failed."), 500
+
+    @app.errorhandler(400)
+    def _invalid_input(exc):
+        return jsonify(error="Invalid request. Check the text and numeric values."), 400
 
     @app.errorhandler(413)
     def _payload_too_large(_err):

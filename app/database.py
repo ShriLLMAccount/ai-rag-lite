@@ -55,6 +55,7 @@ def connect_db(db_path: Path | str) -> sqlite3.Connection:
                 pass
 
     conn = sqlite3.connect(path_str, timeout=10.0, isolation_level=None)
+    conn.create_function("casefold", 1, str.casefold, deterministic=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -230,6 +231,7 @@ def init_db(
             )
 
         now = utc_now_iso()
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(sha256)")
         seed_prefs = dict(DEFAULT_PREFERENCES)
         if config is not None and hasattr(config, "get_initial_preferences"):
             seed_prefs.update(config.get_initial_preferences())

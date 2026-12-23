@@ -11,6 +11,8 @@ class Element {
     remove: name => this.classes.delete(name),
   };
   addEventListener(name, handler) { this.events[name] = handler; }
+  setAttribute(key, value) { this[key] = value; }
+  replaceChildren(...children) { this.children = children; }
   appendChild(child) { this.children.push(child); }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -23,14 +25,18 @@ function el(id) {
 }
 global.document = {
   querySelector: () => null,
-  querySelectorAll: selector => selector === ".delete-doc-btn" ? [el("delete")] : [],
+  querySelectorAll: selector => selector === ".delete-doc-btn" ? [el("delete")] : selector === ".inspect" ? [el("inspect")] : [],
   createElement: () => new Element(),
+  createDocumentFragment: () => new Element(),
   getElementById: id => ["settings-form", "empty-state"].includes(id) ? null : el(id),
 };
-global.window = {};
+global.window = {
+  location: {href: "http://localhost/", assign(path) { this.redirect = path; }},
+  history: {replaceState(a, b, url) { window.location.href = url.href; }},
+};
 const requests = [];
 global.fetch = (url, options) => new Promise(resolve => {
-  requests.push({url, options, body: JSON.parse(options.body), resolve});
+  requests.push({url, options, body: options?.body && JSON.parse(options.body), resolve});
 });
 
 require("../app/static/js/app.js");
@@ -83,6 +89,8 @@ async function run() {
   reply(b, result);
   await valid;
   assert.equal(messages.children.length, 2);
+  assert.equal(el("conv-list").children[0].children[0].href, "http://localhost/?conversation_id=7");
+  assert.equal(el("chat-count").textContent, "1");
   assert.equal(preview.disabled, false);
 
   // Invalidate after headers arrive, while response.json() is pending.
@@ -90,7 +98,7 @@ async function run() {
   const pending = next("/api/inference/preview");
   let finish;
   pending.resolve({ok: true, json: () => new Promise(resolve => { finish = resolve; })});
-  await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   select(3);
   assert.ok(pending.options.signal.aborted);
   finish(payload);
@@ -130,6 +138,52 @@ async function run() {
   global.confirm = text => { notice = text; return false; };
   await el("delete").events.click();
   assert.match(notice, /saved conversation excerpts and generated answers.*may remain/);
+
+  const inspect = el("inspect");
+  inspect.dataset.id = 1;
+  inspect.events.click();
+  const oldFile = next("/api/documents/1?page=1");
+  el("inspection").close();
+  inspect.dataset.id = 2;
+  inspect.events.click();
+  const currentFile = next("/api/documents/2?page=1");
+  reply(currentFile, {document: {title: "current"}, text: "new", has_more: true});
+  await new Promise(resolve => setImmediate(resolve));
+  reply(oldFile, {document: {title: "old"}, text: "stale"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el("file-text").textContent, "new");
+  assert.equal(el("file-next").disabled, false);
+  await el("purge").events.click();
+  assert.match(notice, /linked source cards/);
+  assert.equal(requests.length, 0);
+  el("inspection").close();
+
+  const older = el("older");
+  older.dataset.before = "11";
+  let inserted;
+  older.parentElement = {
+    nextElementSibling: {getBoundingClientRect: () => ({top: inserted ? 175 : 25})},
+    after(fragment) { inserted = fragment.children; },
+  };
+  older.nextElementSibling = {};
+  messages.scrollTop = 25;
+  const loading = older.events.click();
+  await older.events.click();
+  reply(next("/api/conversations/7?before=11"), {
+    messages: [{id: 9, content: "earlier"}, {id: 10, content: "later"}],
+    omitted_messages: 8,
+  });
+  await loading;
+  assert.deepEqual(inserted.map(article => article.children[1].textContent), ["earlier", "later"]);
+  assert.equal(messages.scrollTop, 175);
+  assert.equal(older.dataset.before, 9);
+  assert.equal(requests.length, 0);
+
+  const expired = search();
+  next("/api/search").resolve({status: 401, ok: false, json: async () => ({error: "Expired"})});
+  await expired;
+  assert.equal(window.location.redirect, "/login");
+  assert.equal(el("send-btn").disabled, false);
 }
 // A pending Promise alone does not keep Node alive.
 process.exitCode = 1;

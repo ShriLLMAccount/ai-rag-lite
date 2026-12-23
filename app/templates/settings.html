@@ -38,6 +38,7 @@
     <label for="top-k-input">Retrieved chunks per search (top-k, max {{ max_top_k }})</label>
     <input type="number" id="top-k-input" name="top_k" min="1" max="{{ max_top_k }}" value="{{ prefs.get('top_k', '4') }}">
 
+    <small>Token settings persist across restarts. A low limit can truncate answers.</small>
     <label for="max-tokens-input">Max model output tokens (32–{{ max_allowed_output_tokens }})</label>
     <input type="number" id="max-tokens-input" name="max_output_tokens" min="32" max="{{ max_allowed_output_tokens }}" value="{{ prefs.get('max_output_tokens', '512') }}">
 
@@ -68,7 +69,7 @@
   <section class="card">
     <h2>Application limits &amp; storage</h2>
     <dl class="info-grid">
-      <dt>Data directory</dt><dd><code>{{ data_dir_configured }}</code></dd>
+      <dt>Storage</dt><dd>Local SQLite · unencrypted</dd>
       <dt>Chunk size / overlap</dt><dd>{{ chunk_size }} / {{ chunk_overlap }} characters</dd>
       <dt>Max upload size</dt><dd>{{ max_upload_kib }} KiB (.txt, .md, UTF-8)</dd>
       <dt>Max question length</dt><dd>{{ max_question_chars }} characters</dd>

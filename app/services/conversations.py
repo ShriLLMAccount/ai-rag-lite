@@ -65,6 +65,7 @@ def list_conversations(
     *,
     limit: int = 50,
     offset: int = 0,
+    query: str = "",
 ) -> list[ConversationSummary]:
     bounded_limit = max(1, min(limit, 200))
     bounded_offset = max(0, offset)
@@ -72,11 +73,11 @@ def list_conversations(
         """
         SELECT id, title, created_at, updated_at
         FROM conversations
-        WHERE user_id = ?
+        WHERE user_id = ? AND (? = '' OR instr(casefold(title), ?))
         ORDER BY updated_at DESC, id DESC
         LIMIT ? OFFSET ?
         """,
-        (user_id, bounded_limit, bounded_offset),
+        (user_id, query, query, bounded_limit, bounded_offset),
     ).fetchall()
     return [
         ConversationSummary(
@@ -250,6 +251,7 @@ def get_messages(
     conversation_id: int,
     *,
     limit: int = 200,
+    before: int | None = None,
 ) -> list[MessageRecord]:
     conv = get_conversation(conn, user_id, conversation_id)
     if conv is None:
@@ -261,13 +263,13 @@ def get_messages(
         FROM (
             SELECT id, conversation_id, role, mode, content, provider, model, created_at
             FROM messages
-            WHERE conversation_id = ?
+            WHERE conversation_id = ? AND id <= ?
             ORDER BY id DESC
             LIMIT ?
         )
         ORDER BY id ASC
         """,
-        (conversation_id, bounded_limit),
+        (conversation_id, before - 1 if before else 2**63 - 1, bounded_limit),
     ).fetchall()
     if not msg_rows:
         return []

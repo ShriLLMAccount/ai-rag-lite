@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections import deque
 from dataclasses import asdict
@@ -10,6 +9,7 @@ from typing import Any
 
 from flask import (
     Blueprint,
+    abort,
     current_app,
     g,
     jsonify,
@@ -19,6 +19,7 @@ from flask import (
     url_for,
 )
 
+from app.services.citations import citation_labels
 from app.auth import (
     SESSION_COOKIE_NAME,
     authenticate_user,
@@ -50,6 +51,7 @@ from app.services.conversations import (
 )
 from app.services.documents import (
     DocumentValidationError,
+    DuplicateDocumentError,
     delete_document,
     get_document_summary,
     ingest_document,
@@ -59,7 +61,6 @@ from app.services.preview_store import PreviewRecord, PreviewStore
 from app.services.retrieval import RetrievedChunk, retrieve_chunks, revalidate_chunks
 
 main_bp = Blueprint("main", __name__)
-_CITATION_RE = re.compile(r"\[(S\d+)\]")
 
 
 def _serialize_message(msg) -> dict:
@@ -104,6 +105,8 @@ def _parse_int_strict(value: Any, name: str) -> tuple[int | None, str | None]:
         return None, None
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None, f"{name} must be a positive integer."
+    if isinstance(value, str) and (not value.isascii() or not value.isdecimal() or len(value) > 19):
+        return None, f"{name} must be a positive integer."
     try:
         val = int(value)
         if not 0 < val <= 2**63 - 1:
@@ -114,8 +117,69 @@ def _parse_int_strict(value: Any, name: str) -> tuple[int | None, str | None]:
 
 
 def _get_json_body() -> dict:
-    data = request.get_json(silent=True)
-    return data if isinstance(data, dict) else {}
+    try:
+        data = request.get_json(silent=True)
+    except RecursionError:
+        abort(400)
+    if not isinstance(data, dict):
+        abort(400)
+    for key in ("question", "provider", "title", "request_id", "preview_id", "theme"):
+        if key in data:
+            value = data[key]
+            if not isinstance(value, str) or "\x00" in value:
+                abort(400)
+            try:
+                value.encode("utf-8")
+            except UnicodeError:
+                abort(400)
+    return data
+
+
+@main_bp.before_request
+def _check_path_ids():
+    # Validate digit length before conversion, including inputs beyond
+    # Python's integer-string limit and SQLite's signed rowid range.
+    for key, value in (request.view_args or {}).items():
+        if key in ("doc_id", "conv_id"):
+            if not value.isascii() or not value.isdecimal() or len(value) > 19:
+                abort(400)
+            number = int(value)
+            if not 0 < number < 2**63:
+                abort(400)
+            request.view_args[key] = number
+
+
+def _number(key, default=None, maximum=2**63 - 1):
+    value, error = _parse_int_strict(request.args.get(key), key)
+    if error or (value is not None and value > maximum):
+        abort(400)
+    return value if value is not None else default
+
+
+def _library_page(documents, prefix="", size=20):
+    term = request.args.get(prefix + "q", "").strip()
+    if len(term) > 120 or "\x00" in term:
+        abort(400)
+    query = term.casefold()
+    page = _number(prefix + "page", 1)
+    uid = g.session.user_id
+    if documents:
+        total = g.db.execute("SELECT count(*) FROM documents").fetchone()[0]
+        count = g.db.execute(
+            "SELECT count(*) FROM documents WHERE instr(casefold(title), ?) OR instr(casefold(original_name), ?)",
+            (query, query),
+        ).fetchone()[0] if query else total
+    else:
+        total = g.db.execute("SELECT count(*) FROM conversations WHERE user_id=?", (uid,)).fetchone()[0]
+        count = g.db.execute(
+            "SELECT count(*) FROM conversations WHERE user_id=? AND instr(casefold(title), ?)",
+            (uid, query),
+        ).fetchone()[0] if query else total
+    pages = max(1, (count + size - 1) // size)
+    page = min(page, pages)
+    opts = dict(limit=size, offset=(page - 1) * size, query=query)
+    rows = list_documents(g.db, **opts) if documents else list_conversations(g.db, uid, **opts)
+    return rows, dict(total=total, matches=count, page=page, pages=pages, q=term, limit=size)
 
 
 @main_bp.route("/health", methods=["GET"])
@@ -177,18 +241,19 @@ def index():
     cfg = current_app.config["APP_CONFIG"]
     prefs = get_all_preferences(conn)
     registry = current_app.extensions["provider_registry"]
-    conversations = list_conversations(conn, session.user_id)
-    documents = list_documents(conn)
+    conversations, chats = _library_page(False, "c")
+    documents, docs = _library_page(True, "d")
 
-    active_conv_id = _parse_int_opt(request.args.get("conversation_id"))
+    active_conv_id = _number("conversation_id")
     active_conv = None
     messages = []
     total_messages = 0
     omitted_messages = 0
     if active_conv_id is not None:
         active_conv = get_conversation(conn, session.user_id, active_conv_id)
-    if active_conv is None and conversations:
-        active_conv = conversations[0]
+    if active_conv is None and chats["total"]:
+        latest = list_conversations(conn, session.user_id, limit=1)
+        active_conv = latest[0] if latest else None
     if active_conv is not None:
         messages = get_messages(conn, session.user_id, active_conv.id)
         total_messages = count_messages(conn, session.user_id, active_conv.id)
@@ -207,7 +272,7 @@ def index():
         app_version=APP_VERSION,
         username=session.username,
         csrf_token=session.csrf_token,
-        conversations=conversations,
+        conversations=conversations, chats=chats, docs=docs,
         active_conv=active_conv,
         messages=messages,
         total_messages=total_messages,
@@ -244,15 +309,14 @@ def settings():
         max_context_chars=cfg.max_context_chars,
         max_question_chars=cfg.max_question_chars,
         max_upload_kib=cfg.max_upload_bytes // 1024,
-        data_dir_configured=str(cfg.data_dir),
     )
 
 
 @main_bp.route("/api/conversations", methods=["GET"])
 @login_required
 def api_list_conversations():
-    convs = list_conversations(g.db, g.session.user_id)
-    return jsonify({"conversations": [asdict(c) for c in convs]})
+    convs, meta = _library_page(False, size=_number("limit", 50, 100))
+    return jsonify(conversations=convs, **meta)
 
 
 @main_bp.route("/api/conversations", methods=["POST"])
@@ -265,15 +329,31 @@ def api_create_conversation():
     return jsonify({"conversation": asdict(conv)}), 201
 
 
-@main_bp.route("/api/conversations/<int:conv_id>", methods=["GET"])
+@main_bp.patch("/api/conversations/<conv_id>")
+@login_required
+@csrf_required
+def rename_conversation(conv_id):
+    title = _get_json_body().get("title", "").strip()
+    if not title or len(title) > 120:
+        return jsonify(error="Enter a title of 1 to 120 characters."), 400
+    if not g.db.execute("UPDATE conversations SET title=? WHERE id=? AND user_id=?",
+                        (title, conv_id, g.session.user_id)).rowcount:
+        abort(404)
+    return jsonify(title=title)
+
+
+@main_bp.route("/api/conversations/<conv_id>", methods=["GET"])
 @login_required
 def api_get_conversation(conv_id: int):
     conv = get_conversation(g.db, g.session.user_id, conv_id)
     if conv is None:
         return jsonify({"error": "Conversation not found."}), 404
-    msgs = get_messages(g.db, g.session.user_id, conv_id)
+    before = _number("before")
+    msgs = get_messages(g.db, g.session.user_id, conv_id, before=before)
     total_messages = count_messages(g.db, g.session.user_id, conv_id)
-    omitted_messages = max(0, total_messages - len(msgs))
+    omitted_messages = g.db.execute(
+        "SELECT count(*) FROM messages WHERE conversation_id=? AND id < ?", (conv_id, msgs[0].id)
+    ).fetchone()[0] if msgs else 0
     return jsonify({
         "conversation": asdict(conv),
         "messages": [_serialize_message(m) for m in msgs],
@@ -282,7 +362,7 @@ def api_get_conversation(conv_id: int):
     })
 
 
-@main_bp.route("/api/conversations/<int:conv_id>", methods=["DELETE"])
+@main_bp.route("/api/conversations/<conv_id>", methods=["DELETE"])
 @login_required
 @csrf_required
 def api_delete_conversation(conv_id: int):
@@ -295,8 +375,8 @@ def api_delete_conversation(conv_id: int):
 @main_bp.route("/api/documents", methods=["GET"])
 @login_required
 def api_list_documents():
-    docs = list_documents(g.db)
-    return jsonify({"documents": [asdict(d) for d in docs]})
+    docs, meta = _library_page(True, size=_number("limit", 100, 100))
+    return jsonify(documents=docs, **meta)
 
 
 @main_bp.route("/api/documents", methods=["POST"])
@@ -309,6 +389,8 @@ def api_upload_document():
         return jsonify({"error": "Please select a .txt or .md file to upload."}), 400
 
     title = (request.form.get("title") or "").strip() or None
+    if title and ("\x00" in title or len(title) > 120):
+        abort(400)
     raw_bytes = uploaded.read(cfg.max_upload_bytes + 1)
     try:
         doc = ingest_document(
@@ -320,22 +402,37 @@ def api_upload_document():
             chunk_overlap=cfg.chunk_overlap,
             max_upload_bytes=cfg.max_upload_bytes,
         )
+    except DuplicateDocumentError as exc:
+        return jsonify(error=str(exc)), 409
     except DocumentValidationError as exc:
         return jsonify({"error": str(exc)}), 400
-    except sqlite3.Error:
-        return jsonify({"error": "Database error while storing document."}), 500
 
     return jsonify({"document": asdict(doc)}), 201
 
 
-@main_bp.route("/api/documents/<int:doc_id>", methods=["DELETE"])
+@main_bp.get("/api/documents/<doc_id>")
+@login_required
+def inspect_document(doc_id):
+    page = _number("page", 1, 1000000)
+    doc = get_document_summary(g.db, doc_id)
+    if not doc:
+        abort(404)
+    text = g.db.execute("SELECT substr(content, ?, 4001) FROM documents WHERE id=?",
+                        ((page - 1) * 4000 + 1, doc_id)).fetchone()
+    if not text:
+        abort(404)
+    return jsonify(document=doc, text=text[0][:4000], has_more=len(text[0]) > 4000, page=page)
+
+
+@main_bp.route("/api/documents/<doc_id>", methods=["DELETE"])
 @login_required
 @csrf_required
 def api_delete_document(doc_id: int):
-    try:
-        deleted = delete_document(g.db, doc_id)
-    except sqlite3.Error:
-        return jsonify({"error": "Database error while deleting document."}), 500
+    data = _get_json_body() if request.is_json else {}
+    purge = data.get("purge_excerpts", False)
+    if not isinstance(purge, bool) or (purge and data.get("confirmed") is not True):
+        abort(400)
+    deleted = delete_document(g.db, doc_id, purge_excerpts=purge)
     if not deleted:
         return jsonify({"error": "Document not found."}), 404
     return jsonify({"deleted": True})
@@ -375,7 +472,10 @@ def api_search():
 
     prefs = get_all_preferences(conn)
     pref_top_k = _parse_int_opt(prefs.get("top_k"), cfg.default_top_k) or cfg.default_top_k
-    req_top_k = _parse_int_opt(data.get("top_k"), pref_top_k) or pref_top_k
+    req_top_k, error = _parse_int_strict(data.get("top_k"), "top_k")
+    if error:
+        abort(400)
+    req_top_k = req_top_k or pref_top_k
     top_k = max(1, min(req_top_k, cfg.max_top_k))
 
     chunks = retrieve_chunks(conn, question, top_k=top_k, document_id=document_id)
@@ -425,8 +525,6 @@ def api_search():
         return jsonify({"error": str(exc)}), 404
     except SourceConflictError as exc:
         return jsonify({"error": str(exc)}), 409
-    except sqlite3.Error:
-        return jsonify({"error": "Could not save the search. Please retry."}), 500
 
     return jsonify({
         "conversation": asdict(updated_conv) if updated_conv else None,
@@ -482,13 +580,16 @@ def api_inference_preview():
     if not p_status.configured:
         return jsonify({"error": p_status.note}), 400
 
+    if provider_name != prefs.get("provider", "mock"):
+        return jsonify(error="Provider changed. Reload the workspace before previewing."), 409
+
     raw_chunk_ids = data.get("chunk_ids")
     if not raw_chunk_ids or not isinstance(raw_chunk_ids, list) or len(raw_chunk_ids) == 0:
         return jsonify({"error": "No supporting evidence provided. Generation requires valid source excerpts."}), 400
 
     clean_chunk_ids: list[int] = []
     for cid in raw_chunk_ids:
-        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+        if isinstance(cid, bool) or not isinstance(cid, int) or not 0 < cid < 2**63:
             return jsonify({"error": "Invalid chunk ID in request."}), 400
         clean_chunk_ids.append(cid)
 
@@ -582,6 +683,7 @@ def api_inference_preview():
                 for ex in context.excerpts
             ],
             "evidence_char_count": context.evidence_char_count,
+            "max_output_tokens": record.max_output_tokens,
             "expires_in_seconds": 300,
         }
     })
@@ -674,6 +776,9 @@ def api_inference_confirm():
     if not p_status.configured:
         return jsonify({"error": p_status.note}), 400
 
+    if record.model != p_status.model or record.is_external != p_status.is_external:
+        return jsonify(error="Provider configuration changed. Preview again."), 409
+
     request_id = str(data.get("request_id") or "").strip()[:128]
     if request_id:
         dedup_lock = current_app.extensions["recent_request_ids_lock"]
@@ -761,7 +866,7 @@ def api_inference_confirm():
     except ProviderError as exc:
         err_msg = exc.user_message
         try:
-            add_message(
+            error_id = add_message(
                 conn,
                 user_id=session.user_id,
                 conversation_id=conv_id,
@@ -775,12 +880,12 @@ def api_inference_confirm():
             return jsonify({
                 "error": "Conversation was deleted while generating the answer. The result was discarded."
             }), 404
-        return jsonify({"error": err_msg}), 502
+        return jsonify({"error": err_msg, "message_id": error_id}), 502
     finally:
         inf_lock.release()
 
     allowed_labels = set(record.source_labels)
-    raw_cited = tuple(dict.fromkeys(_CITATION_RE.findall(response.text)))
+    raw_cited = citation_labels(response.text)
     unsupported_citations = [lbl for lbl in raw_cited if lbl not in allowed_labels]
     answer_text = response.text
 
@@ -798,6 +903,10 @@ def api_inference_confirm():
     if unsupported_citations:
         joined = ", ".join(f"[{lbl}]" for lbl in unsupported_citations)
         citation_warning = f"Warning: This response contains unsupported citation label(s): {joined}."
+        warnings.append(citation_warning)
+
+    elif not raw_cited:
+        citation_warning = "Warning: No recognized source citations. Check the evidence before relying on this answer."
         warnings.append(citation_warning)
 
     if warnings:
@@ -916,6 +1025,6 @@ def api_update_settings():
             conn.execute("ROLLBACK")
         except sqlite3.Error:
             pass
-        return jsonify({"error": "Database error while updating preferences."}), 500
+        raise
 
     return jsonify({"preferences": get_all_preferences(conn)})

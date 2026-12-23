@@ -1,6 +1,21 @@
 {% extends "base.html" %}
 {% block title %}{{ app_name }}{% endblock %}
 {% block body %}
+{% macro browse(prefix, info, label, other, peer) %}
+  <form class="browse" method="get">
+    {% if active_conv %}<input type="hidden" name="conversation_id" value="{{ active_conv.id }}">{% endif %}
+    <input type="hidden" name="{{ other }}page" value="{{ peer.page }}">
+    <input type="hidden" name="{{ other }}q" value="{{ peer.q }}">
+    <input type="search" name="{{ prefix }}q" aria-label="Filter {{ label }}" placeholder="Filter {{ label }}" maxlength="120" value="{{ info.q }}">
+    <button class="btn btn-secondary">Find</button>
+    {% if info.q %}<button class="icon-btn clear-filter" type="button">Clear</button>{% endif %}
+    <div class="pager">
+      <button class="icon-btn" name="{{ prefix }}page" value="{{ info.page - 1 }}" {% if info.page == 1 %}disabled{% endif %}>Previous</button>
+      <span id="{{ 'chat' if prefix == 'c' else 'document' }}-page">{{ info.matches }} found · {{ info.page }}/{{ info.pages }}</span>
+      <button class="icon-btn" name="{{ prefix }}page" value="{{ info.page + 1 }}" {% if info.page == info.pages %}disabled{% endif %}>Next</button>
+    </div>
+  </form>
+{% endmacro %}
 <div class="app-shell">
   <aside class="sidebar" aria-label="Navigation">
     <div class="sidebar-header">
@@ -13,40 +28,43 @@
     </div>
 
     <section class="sidebar-section" aria-label="Conversation history">
-      <h2 class="section-label">Conversations</h2>
+      <h2 class="section-label">Conversations (<span id="chat-count">{{ chats.total }}</span>)</h2>
+      {{ browse("c", chats, "conversations", "d", docs) }}
       <ul id="conv-list" class="nav-list">
         {% for conv in conversations %}
           <li class="nav-item {% if active_conv and conv.id == active_conv.id %}active{% endif %}" data-conv-id="{{ conv.id }}">
-            <a href="{{ url_for('main.index', conversation_id=conv.id) }}" class="nav-link">{{ conv.title }}</a>
+            <a href="{{ url_for('main.index', conversation_id=conv.id, cq=chats.q, cpage=chats.page, dq=docs.q, dpage=docs.page) }}" class="nav-link">{{ conv.title }}</a>
+            <button class="icon-btn rename" data-id="{{ conv.id }}" aria-label="Rename {{ conv.title }}">Edit</button>
             <button type="button" class="icon-btn delete-conv-btn" data-conv-id="{{ conv.id }}" title="Delete conversation" aria-label="Delete {{ conv.title }}">&times;</button>
           </li>
         {% else %}
-          <li class="empty-inline muted">No conversations yet.</li>
+          <li class="empty-inline muted">No conversations found.</li>
         {% endfor %}
       </ul>
     </section>
 
     <section class="sidebar-section" aria-label="Document management">
-      <h2 class="section-label">Documents ({{ documents|length }})</h2>
+      <h2 class="section-label">Documents ({{ docs.total }})</h2>
       <form id="upload-form" class="upload-box">
         <label for="doc-file" class="sr-only">Upload .txt or .md document</label>
         <input type="file" id="doc-file" name="file" accept=".txt,.md,text/plain,text/markdown" required>
         <button type="submit" id="upload-btn" class="btn btn-secondary btn-block">Upload (.txt / .md)</button>
-        <p class="hint muted">Max {{ max_upload_kib }} KiB, UTF-8</p>
+        <p class="hint muted">Max {{ max_upload_kib }} KiB, UTF-8. Open a title to inspect it. This page supplies the search scope options.</p>
       </form>
       <div id="upload-status" class="status-msg" role="status" aria-live="polite"></div>
 
+      {{ browse("d", docs, "documents", "c", chats) }}
       <ul id="doc-list" class="nav-list doc-list">
         {% for doc in documents %}
           <li class="doc-item" data-doc-id="{{ doc.id }}">
             <div class="doc-meta">
-              <span class="doc-title" title="{{ doc.original_name }}">{{ doc.title }}</span>
+              <button class="doc-title inspect" data-id="{{ doc.id }}" title="Inspect {{ doc.original_name }}">{{ doc.title }} · #{{ doc.id }}</button>
               <span class="doc-sub muted">{{ doc.chunk_count }} chunk{{ 's' if doc.chunk_count != 1 else '' }} &middot; {{ (doc.byte_size / 1024)|round(1) }} KiB</span>
             </div>
             <button type="button" class="icon-btn delete-doc-btn" data-doc-id="{{ doc.id }}" title="Delete document" aria-label="Delete {{ doc.title }}">&times;</button>
           </li>
         {% else %}
-          <li class="empty-inline muted">No documents uploaded.</li>
+          <li class="empty-inline muted">No documents found.</li>
         {% endfor %}
       </ul>
     </section>
@@ -65,20 +83,16 @@
       <div>
         <h1 id="active-conv-title">{{ active_conv.title if active_conv else 'Welcome' }}</h1>
         <p class="muted small">
-          Offline search works without any AI provider.
-          {% if prefs.get('external_inference_enabled') == '1' and selected_status and selected_status.is_external %}
-            External provider <strong>{{ selected_status.display_name }}</strong> enabled (preview &amp; confirm required).
-          {% else %}
-            External inference disabled by default.
-          {% endif %}
+          Search is local · {{ prefs.provider }} · External inference {{ 'enabled (confirmation required)' if prefs.external_inference_enabled == '1' else 'off' }}
         </p>
       </div>
       <div class="header-controls">
+        <button class="icon-btn" id="latest">Latest ↓</button>
         <label for="doc-scope-select" class="sr-only">Search scope</label>
-        <select id="doc-scope-select" class="compact-select" title="Optional document filter">
+        <select id="doc-scope-select" class="compact-select" title="Choose from the current document page. Filter documents to find older files.">
           <option value="">All documents</option>
           {% for doc in documents %}
-            <option value="{{ doc.id }}">{{ doc.title }}</option>
+            <option value="{{ doc.id }}">{{ doc.title }} · #{{ doc.id }}</option>
           {% endfor %}
         </select>
       </div>
@@ -89,13 +103,16 @@
     <section id="messages-container" class="messages" aria-live="polite" data-conv-id="{{ active_conv.id if active_conv else '' }}" data-provider="{{ prefs.get('provider', 'mock') }}">
       {% if omitted_messages and omitted_messages > 0 %}
         <div class="alert alert-info history-notice" role="status">
-          Showing the newest {{ messages|length }} of {{ total_messages }} messages ({{ omitted_messages }} older message{{ 's' if omitted_messages != 1 else '' }} omitted from display).
+          <button id="older" class="btn btn-secondary" data-before="{{ messages[0].id }}">Load older messages</button>
+          <span>
+          Showing the newest {{ messages|length }} of {{ total_messages }} messages ({{ omitted_messages }} older message{{ 's' if omitted_messages != 1 else '' }} omitted from display).</span>
         </div>
       {% endif %}
       {% if messages %}
         {% for msg in messages %}
           <article class="message message-{{ msg.role }} message-mode-{{ msg.mode }}">
             <div class="message-header">
+              <button class="icon-btn copy">Copy</button>
               <span class="role-label">
                 {% if msg.role == 'user' %}You{% elif msg.mode == 'offline_search' %}Offline search{% elif msg.mode == 'ai_answer' %}AI answer{% else %}Error{% endif %}
               </span>
@@ -109,7 +126,7 @@
             </div>
             <div class="message-body">{{ msg.content }}</div>
             {% if msg.sources %}
-              <details class="sources-details" open>
+              <details class="sources-details">
                 <summary>Sources ({{ msg.sources|length }})</summary>
                 <ul class="source-list">
                   {% for src in msg.sources %}
@@ -153,6 +170,20 @@
     </form>
   </main>
 </div>
+
+<dialog id="inspection" class="preview-dialog" aria-labelledby="file-title">
+  <div class="dialog-content">
+    <h2 id="file-title">Document</h2>
+    <p id="file-meta" class="small"></p>
+    <div id="file-text" class="preview-body" tabindex="0"></div>
+    <form method="dialog" class="dialog-actions">
+      <button type="button" class="icon-btn" id="purge">Delete file + linked excerpts</button>
+      <button type="button" class="btn btn-secondary" id="file-prev">Previous</button>
+      <button type="button" class="btn btn-secondary" id="file-next">Next</button>
+      <button class="btn btn-primary">Close</button>
+    </form>
+  </div>
+</dialog>
 
 <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-title">
   <div class="dialog-content">

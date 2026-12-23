@@ -243,7 +243,7 @@ def delete_session(conn: sqlite3.Connection, raw_token: str | None) -> None:
 def validate_csrf_token(expected: str | None, provided: str | None) -> bool:
     if not expected or not provided:
         return False
-    return hmac.compare_digest(expected, provided)
+    return provided.isascii() and hmac.compare_digest(expected, provided)
 
 
 def is_trusted_host(host_header: str, trusted_hosts: tuple[str, ...]) -> bool:

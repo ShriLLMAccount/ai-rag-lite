@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+from app.services.citations import citation_labels
 from app.auth import redact_secrets
 from app.config import MAX_PROVIDER_RESPONSE_BYTES
 from app.providers.base import (
@@ -26,7 +27,6 @@ from app.providers.base import (
 )
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_CITATION_RE = re.compile(r"\[(S\d+)\]")
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
@@ -118,7 +118,9 @@ class GeminiProvider(InferenceProvider):
             raise ProviderResponseError("Gemini returned an empty response body.")
         try:
             data = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            # Escaped lone surrogates can survive JSON decoding and break SQLite writes.
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise ProviderResponseError("Gemini returned malformed JSON.") from exc
 
         if not isinstance(data, dict):
@@ -158,7 +160,7 @@ class GeminiProvider(InferenceProvider):
         finish_reason = str(raw_finish_reason).strip() if raw_finish_reason is not None and str(raw_finish_reason).strip() else None
         truncated = finish_reason == "MAX_TOKENS"
 
-        cited = tuple(dict.fromkeys(_CITATION_RE.findall(answer_text)))
+        cited = citation_labels(answer_text)
         return InferenceResponse(
             text=answer_text,
             provider=self.name,

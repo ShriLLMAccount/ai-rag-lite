@@ -55,13 +55,14 @@ def chunk_text(
             if end <= start:
                 end = min(total_len, start + chunk_size)
 
-        snippet = text[start:end].strip()
+        window = text[start:end]
+        snippet = window.strip()
         if snippet:
             chunks.append(
                 TextChunk(
                     chunk_index=chunk_index,
-                    start_char=start,
-                    end_char=end,
+                    start_char=end - len(window.lstrip()),
+                    end_char=start + len(window.rstrip()),
                     content=snippet,
                 )
             )
@@ -71,7 +72,13 @@ def chunk_text(
             break
 
         next_start = max(start + 1, end - overlap)
-        # Avoid starting inside leading whitespace left after overlap step.
+        # Advance to a word boundary within the overlap, never beyond the
+        # previous end. Unbroken strings retain their original overlap.
+        if not text[next_start - 1].isspace():
+            for pos in range(next_start, end):
+                if text[pos].isspace():
+                    next_start = pos
+                    break
         while next_start < end and next_start < total_len and text[next_start].isspace():
             next_start += 1
         if next_start <= start:
