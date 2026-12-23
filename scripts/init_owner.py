@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+import sqlite3
 from pathlib import Path
 
 # Allow running directly as `python scripts/init_owner.py` from repo root.
@@ -14,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.auth import create_or_reset_owner, owner_exists, validate_password, validate_username
 from app.config import AppConfig
+from app.maintenance import exclusive
 from app.database import DatabaseError, FTS5UnavailableError, connect_db, init_db
 
 
@@ -29,11 +31,15 @@ def main() -> int:
 
     try:
         config = AppConfig.from_env()
-        init_db(config.db_path, config=config)
-    except (FTS5UnavailableError, DatabaseError) as exc:
+        with exclusive(config.data_dir):
+            init_db(config.db_path, config=config, existing=args.reset)
+            return configure(config, args)
+    except (FTS5UnavailableError, DatabaseError, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+
+def configure(config, args):
     conn = connect_db(config.db_path)
     try:
         if owner_exists(conn) and not args.reset:

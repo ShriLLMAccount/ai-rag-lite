@@ -61,6 +61,12 @@ docs/
 
 ## Installation
 
+For Debian, Ubuntu, Linux Mint and WSL2, see [native installation](docs/INSTALLATION.md). From a checkout, run `sh scripts/setup.sh`, then `.venv/bin/python scripts/init_owner.py` once and `.venv/bin/python run.py`. The following manual steps also install development tools.
+
+See [backup and restore](docs/BACKUP_AND_RESTORE.md) before updating or moving data, and [optional Docker and Railway preparation](docs/DEPLOYMENT.md) for persistent volumes and HTTPS. Docker is optional. No cloud deployment is required.
+
+Settings reports local storage use and available space. Set AI_RAG_LITE_STORAGE_MB and AI_RAG_LITE_WARN_PERCENT to enable a budget advisory. Run `python scripts/diagnose.py` in the activated environment for offline integrity checks.
+
 ### Linux
 
 ```bash
@@ -91,7 +97,7 @@ There are no default passwords and no public registration. Initialize the single
 python scripts/init_owner.py
 ```
 
-To reset credentials (which also invalidates active sessions):
+Stop the application before resetting credentials (which also invalidates active sessions):
 
 ```bash
 python scripts/init_owner.py --reset
@@ -187,7 +193,7 @@ See [docs/ARCHITECTURE_AND_SECURITY.md](docs/ARCHITECTURE_AND_SECURITY.md) for t
 
 - Additional providers: Google Colab notebook inference, OpenRouter, OpenAI-compatible endpoints, optional local inference
 - Optional semantic embeddings and hybrid search (behind `RetrievalBackend` protocol)
-- Additional document formats (PDF, DOCX) and optional Docker packaging
+- Additional document formats (PDF, DOCX) and additional import tools
 
 ## Provider checks and follow-ups
 

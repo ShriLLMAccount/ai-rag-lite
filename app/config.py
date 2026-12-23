@@ -138,6 +138,9 @@ class AppConfig:
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     max_provider_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES
     testing: bool = False
+    storage_budget_mb: int = 0
+    storage_warn_percent: int = 80
+    require_db: bool = False
 
     def get_initial_preferences(self) -> dict[str, str]:
         return {
@@ -178,7 +181,10 @@ class AppConfig:
         )
 
         host = os.environ.get("AI_RAG_LITE_HOST", "127.0.0.1").strip() or "127.0.0.1"
-        port = _parse_int(os.environ.get("AI_RAG_LITE_PORT"), 8080, 1, 65535)
+        raw_port = os.environ.get("AI_RAG_LITE_PORT") or os.environ.get("PORT") or "8080"
+        if not raw_port.isdecimal() or len(raw_port) > 5 or not 1 <= int(raw_port) <= 65535:
+            raise ValueError("Invalid application port.")
+        port = int(raw_port)
         trusted_hosts = _parse_trusted_hosts(os.environ.get("AI_RAG_LITE_TRUSTED_HOSTS"))
         session_ttl = _parse_int(
             os.environ.get("AI_RAG_LITE_SESSION_TTL_SECONDS"),
@@ -206,6 +212,10 @@ class AppConfig:
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         gemini_model = os.environ.get("GEMINI_MODEL", "").strip()
 
+        required = os.environ.get("AI_RAG_LITE_REQUIRE_DB", "0").strip()
+        if required not in ("0", "1"):
+            raise ValueError("AI_RAG_LITE_REQUIRE_DB must be 0 or 1.")
+
         return cls(
             data_dir=resolved_data_dir,
             db_path=resolved_db_path,
@@ -220,4 +230,7 @@ class AppConfig:
             inference_timeout_seconds=timeout,
             max_output_tokens=max_output_tokens,
             testing=testing,
+            storage_budget_mb=_parse_int(os.getenv("AI_RAG_LITE_STORAGE_MB"), 0, 0, 10000000),
+            storage_warn_percent=_parse_int(os.getenv("AI_RAG_LITE_WARN_PERCENT"), 80, 1, 100),
+            require_db=required == "1",
         )

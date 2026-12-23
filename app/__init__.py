@@ -11,6 +11,7 @@ from flask import Flask, abort, g, jsonify, request
 
 from app.auth import SESSION_COOKIE_NAME, is_trusted_host, load_session
 from app.config import AppConfig
+from app.storage import check_startup
 from app.database import connect_db, get_all_preferences, init_db
 from app.providers.registry import ProviderRegistry, build_default_registry
 from app.services.preview_store import PreviewStore
@@ -23,7 +24,8 @@ def create_app(
 ) -> Flask:
     """Create and configure the Flask application instance."""
     app_config = config or AppConfig.from_env()
-    init_db(app_config.db_path, config=app_config)
+    check_startup(app_config)
+    init_db(app_config.db_path, config=app_config, existing=app_config.require_db)
 
     app = Flask(
         __name__,
@@ -53,7 +55,12 @@ def create_app(
             if not is_trusted_host(request.host, app_config.trusted_hosts):
                 abort(400, description="Untrusted Host header.")
 
-        conn = connect_db(app_config.db_path)
+        if request.endpoint == "main.health":
+            return
+        if app_config.require_db and not app_config.db_path.is_file():
+            return jsonify(error="Persistent storage unavailable."), 503
+        conn = (connect_db(app_config.db_path, existing=True) if app_config.require_db
+                else connect_db(app_config.db_path))
         g.db = conn
         raw_token = request.cookies.get(SESSION_COOKIE_NAME)
         g.session = load_session(conn, raw_token)
@@ -84,6 +91,8 @@ def create_app(
     def _database_error(exc):
         if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             return jsonify(error="Database busy. Please retry shortly."), 503, {"Retry-After": "1"}
+        if getattr(exc, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_FULL:
+            return jsonify(error="Storage full. Free space and retry."), 507
         return jsonify(error="Database operation failed."), 500
 
     @app.errorhandler(400)

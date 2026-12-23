@@ -1,0 +1,15 @@
+services:
+  lite:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - library:/data
+    environment:
+      AI_RAG_LITE_STORAGE_MB: "${AI_RAG_LITE_STORAGE_MB:-0}"
+      AI_RAG_LITE_WARN_PERCENT: "${AI_RAG_LITE_WARN_PERCENT:-80}"
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  library: {}

@@ -42,7 +42,7 @@ def verify_fts5_available(conn: sqlite3.Connection | None = None) -> None:
             test_conn.close()
 
 
-def connect_db(db_path: Path | str) -> sqlite3.Connection:
+def connect_db(db_path: Path | str, *, existing=False) -> sqlite3.Connection:
     """Open a SQLite connection configured for safety and low memory usage."""
     path_str = str(db_path)
     if path_str != ":memory:":
@@ -54,7 +54,8 @@ def connect_db(db_path: Path | str) -> sqlite3.Connection:
             except OSError:
                 pass
 
-    conn = sqlite3.connect(path_str, timeout=10.0, isolation_level=None)
+    location = Path(path_str).resolve().as_uri() + "?mode=rw" if existing else path_str
+    conn = sqlite3.connect(location, uri=existing, timeout=10.0, isolation_level=None)
     conn.create_function("casefold", 1, str.casefold, deterministic=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -205,9 +206,10 @@ def init_db(
     *,
     config: Any = None,
     initial_preferences: dict[str, str] | None = None,
+    existing: bool = False,
 ) -> None:
     """Initialize database schema idempotently and ensure FTS5 support."""
-    conn = connect_db(db_path)
+    conn = connect_db(db_path, existing=existing)
     try:
         verify_fts5_available(conn)
         conn.execute("BEGIN IMMEDIATE")

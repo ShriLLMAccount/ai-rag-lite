@@ -19,6 +19,7 @@ from flask import (
     url_for,
 )
 
+from app.storage import storage_status
 from app.services.grounding import recent_questions, safe_previous, weak_evidence
 from app.services.citations import citation_labels
 from app.auth import (
@@ -304,6 +305,7 @@ def settings():
         prefs=prefs,
         provider_statuses=registry.statuses(),
         max_top_k=cfg.max_top_k,
+        storage=storage_status(cfg, conn),
         timeout_seconds=cfg.inference_timeout_seconds,
         max_allowed_output_tokens=MAX_ALLOWED_OUTPUT_TOKENS,
         chunk_size=cfg.chunk_size,

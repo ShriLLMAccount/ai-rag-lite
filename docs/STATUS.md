@@ -1,45 +1,42 @@
-# ai-rag-lite development status
+# ai-rag-lite development checkpoint
 
-Updated 2026-12-22
+Updated 2026-12-22 · Batch 5 complete · Batch 6 has not started
 
-## Batch 4
+## Resume here
 
-- [x] Baseline 178cdc6 verified with 62 tests. Independent Chromium desktop and mobile-width checks passed on that baseline.
-- [x] Provider contract and Gemini parsing changes
-- [x] Synthetic diagnostic, optional previous question and evidence guidance implemented
-- [x] 68 tests passed including Node. Repository Recall@4 held at 96.15%. Combined benchmark peak was 56.9 MB.
-- [ ] Repeat Chromium checks on Batch 4. Verify Gemini model access before any authorized live synthetic test.
+At handoff, branch `main` is based on `5666943c75917bc09278e8d6a2389622fa75c745`. Batch 5 is in the working tree, uncommitted and unpushed. Start with `git status -sb` and `git diff --stat`. Inspect new files separately as Git omits untracked files from that diff. Two untracked independent reviews predate this batch. Preserve them. No container, cloud or physical deployment was performed.
 
-See [Batch 4 verification](BATCH4_REPORT.md). All external calls were simulated.
+## Completed and verified
 
-## Batch 2 and 3 checklist
+- [x] Native foreground startup, loopback health, live WAL snapshot, refusal of restore while running, SIGTERM shutdown, offline replacement and diagnostics passed on disposable WSL2 Linux storage. Setup ran twice offline with existing dependency packages supplied.
+- [x] 73 tests passed, up from 68. Both Node harnesses, shell syntax and Git whitespace checks passed. Recovery after injected failure, FTS and foreign-key corruption rejection, session invalidation and owner access are covered.
+- [x] Standard benchmark peaked at 57,049,088 bytes for application and driver together. Retrieval averaged 2.230 ms. Browser memory excluded. Repository evidence Recall@4 stayed at 96.15% on 52 answerable questions. Five of ten negatives still returned excerpts.
+- [x] Docker and Compose resources, storage warnings, persistent database guard and Railway instructions are present. Compose YAML and port/volume values were checked statically.
 
-- [x] Verified main at eda89e0 with 54 passing tests. Previous independent Chromium smoke passed on that commit only.
-- [x] Library management, retention, input and transaction safeguards
-- [x] Retrieval baseline, measured improvements and citation checks
-- [x] Full offline regression suite including Node event checks, performance runs and documentation
-- [x] Independent desktop and mobile-width Chromium checks completed on 178cdc6
+See [Batch 5 verification](BATCH5_REPORT.md), [installation](INSTALLATION.md), [backup and restore](BACKUP_AND_RESTORE.md) and [deployment](DEPLOYMENT.md).
 
-## Verification
+## Operational state
 
-62 tests passed with Node available. Synthetic evidence Recall@4 increased from 81.73% to 96.15% on the new evaluation. Five of ten unanswerable questions still retrieved excerpts. The separate Waitress process peaked at 57,336 KiB during the bounded Linux scale check. Browser memory was excluded.
+Schema v1 remains unchanged. External inference defaults off. Native startup defaults to loopback. Use the same dedicated data directory for every command. Container startup requires an existing initialized database and owner. If that check fails, check the mount before creating anything. Restore requires a stopped server. Explicit replacement creates a separate recovery snapshot. Backups contain sensitive plaintext and owner hashes.
 
-Schema v1 remains compatible. Initialization adds a non-unique content hash index. Existing files, duplicates, chunk boundaries and history survive. External inference remains disabled by default.
+## Remaining verification
 
-For Batch 4, exercise filtering, document inspection, both deletion choices, older history, clipboard, scope changes and confirmation in a disposable browser profile with mock inference. Verify the configured model separately before synthetic live testing.
+1. Check the storage panel and warnings in a disposable browser profile. Independent Chromium desktop and mobile workflows and simulated Gemini passed on the Batch 4 baseline only.
+2. When separately authorized and an engine is available, verify image build, UID 10001 volume access, persistence and native-to-container restore using synthetic data. Docker was unavailable here.
+3. Railway volume permissions, HTTPS, sleeping and redeployment remain untested. Physical laptop performance and live Gemini also remain unverified. No deployment or provider access is implied by this handoff.
 
-## Not Yet Verified / Deferred
+## Optional offline recheck after changes
 
-- Live Gemini Developer API call (intentionally skipped; only mocked HTTP tests run).
-- Legacy 2010–2014 laptop hardware testing (benchmarked on WSL2 x86_64 Linux only).
-- Deferred features: embeddings/hybrid search, Colab/OpenRouter/OpenAI-compatible/local providers, PDF/DOCX/OCR, Docker, multi-user accounts.
+Use a project virtual environment with development requirements and Node on PATH. Run from a clean checkout without a real .env file.
 
-## Resume Commands
-
-```bash
-source .venv/bin/activate
-python -m pytest -v
-python scripts/evaluate.py --compare
-python scripts/benchmark.py
-python scripts/scale_check.py  # Linux, disposable loopback server
+```sh
+sandbox=$(mktemp -d)
+export HOME="$sandbox" XDG_DATA_HOME="$sandbox/xdg" AI_RAG_LITE_DATA_DIR="$sandbox/data"
+.venv/bin/python -m pytest -q
+.venv/bin/python scripts/evaluate.py
+.venv/bin/python scripts/benchmark.py
+sh -n scripts/setup.sh
+git diff --check
 ```
+
+Earlier evidence is in [Batch 4](BATCH4_REPORT.md) and [Batches 2 and 3](BATCH2_BATCH3_REPORT.md).
