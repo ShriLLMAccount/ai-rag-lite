@@ -118,6 +118,13 @@ def test_storage_privacy_health_and_full(app_config, client, monkeypatch):
         assert stats["warning"] and stats["total"] >= stats["database"] + 650000
     html = client.get("/settings").text
     assert "near capacity" in html and str(cfg.data_dir) not in html
+    assert "0 documents · 0 conversations" in html
+    assert client.post("/api/conversations", headers={"X-CSRF-Token": token}, json={}).status_code == 201
+    with closing(connect_db(cfg.db_path)) as db:
+        ingest_document(db, filename="one.txt", raw_bytes=b"Singular check")
+    html_one = client.get("/settings").text
+    assert "1 document · 1 conversation" in html_one
+    assert "1 documents" not in html_one and "1 conversations" not in html_one
 
     def full(*args, **kwargs):
         exc = sqlite3.OperationalError("database or disk is full")

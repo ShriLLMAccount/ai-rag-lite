@@ -72,7 +72,7 @@
   <section class="card">
     <h2>Application limits &amp; storage</h2>
     {% if storage.warning %}<p role="alert" class="alert alert-warning">Storage is near capacity. Check available space before uploading or backing up.</p>{% endif %}
-    <p>{{ storage.documents }} documents · {{ storage.conversations }} conversations</p>
+    <p>{{ storage.documents }} document{% if storage.documents != 1 %}s{% endif %} · {{ storage.conversations }} conversation{% if storage.conversations != 1 %}s{% endif %}</p>
     <p>Database {{ storage.database|filesizeformat }} · WAL {{ storage.wal|filesizeformat }} · Data directory {{ storage.total|filesizeformat }}{% if storage.partial %} (partial estimate){% endif %}</p>
     <p>Filesystem free {{ storage.free|filesizeformat if storage.free is not none else 'unknown' }} ·
     Budget {{ storage.budget|filesizeformat if storage.budget else 'unset' }} · Warning at {{ storage.threshold }}%</p>

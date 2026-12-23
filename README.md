@@ -1,6 +1,6 @@
 # ai-rag-lite
 
-A lightweight, self-hosted Retrieval-Augmented Generation (RAG) web application designed for older, resource-constrained computers.
+A lightweight, self-hosted, independent Retrieval-Augmented Generation (RAG) web application for personal and experimental workloads, designed for older, resource-constrained computers and optional free-tier cloud hosting.
 
 - **Offline-first**: Upload `.txt` and `.md` documents, search with SQLite FTS5 + BM25, and inspect source excerpts with zero external API calls.
 - **Privacy-by-default**: External AI inference is disabled by default even if an API key is configured. Every inference request shows an exact preview of the question and excerpts before you confirm transmission.
@@ -23,9 +23,12 @@ A lightweight, self-hosted Retrieval-Augmented Generation (RAG) web application 
 ```
 run.py                      Waitress WSGI entrypoint (binds 127.0.0.1:8080)
 app/
+  app.py / config.py        (see below)
   __init__.py               Flask app factory, security headers, DB lifecycle
   config.py                 Environment config, private data dir, secret key mgmt
   database.py               SQLite + FTS5 probe, versioned schema v1, preferences
+  maintenance.py            Online backup, verified offline restore, instance lock
+  storage.py                Startup database guard and Settings storage estimates
   auth.py                   scrypt hashing, sessions, CSRF, throttling, host check
   routes.py                 HTML pages and JSON API routes
   services/
@@ -34,6 +37,7 @@ app/
     retrieval.py            Safe FTS5 + BM25 search & source revalidation
     context_builder.py      Bounded prompt & preview builder (no filenames/paths)
     conversations.py        Persistent chats, messages, and source references
+    preview_store.py        In-memory single-use preview and confirmation records
   providers/
     base.py                 InferenceProvider interface & error hierarchy
     mock.py                 Deterministic offline mock provider
@@ -43,14 +47,27 @@ app/
   static/css/style.css      Lightweight stylesheet with light & dark themes
   static/js/app.js          Minimal vanilla JS (no build step, safe DOM APIs)
 scripts/
+  setup.sh                  Portable native Linux virtual environment setup
   init_owner.py             CLI owner account initialization / password reset
+  health.py                 Localhost-only /health liveness probe
+  diagnose.py               Offline SQLite integrity, FTS5, and config diagnostics
+  backup.py                 Verified online SQLite snapshot export
+  restore.py                Offline snapshot verification and atomic restore
   benchmark.py              Repeatable RSS/latency benchmark on synthetic data
   evaluate.py               Labeled synthetic retrieval evaluation
   scale_check.py            Linux loopback server workload
-tests/                      pytest suite (external network blocked)
+tests/                      pytest suite and Node JS behavioral harnesses
 docs/
-  STATUS.md                 Current verification and session handoff
+  STATUS.md                 Current verification and development checkpoint
+  INSTALLATION.md           Native Linux installation and troubleshooting
+  BACKUP_AND_RESTORE.md     Portable backup and offline restore procedures
+  DEPLOYMENT.md             Optional Docker Compose and Railway preparation
   ARCHITECTURE_AND_SECURITY.md
+  PROVIDER_INTEGRATION.md   Provider adapter contract and offline test pattern
+  RETRIEVAL_EVALUATION.md   Retrieval benchmark methodology and results
+  KNOWN_LIMITATIONS.md      Known limitations and unverified environments
+  RELEASE_CHECKLIST.md      Pre-release validation checklist
+CHANGELOG.md                Release candidate changelog
 ```
 
 ## System Requirements

@@ -1,0 +1,243 @@
+name: Docker Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  docker-integration:
+    name: Verify Docker Compose lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      COMPOSE_PROJECT_NAME: ai-rag-lite-ci-verify
+      MIGRATION_PROJECT_NAME: ai-rag-lite-ci-migrate
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate Compose configuration
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" config --quiet
+          echo "Compose configuration valid."
+
+      - name: Build application image
+        run: docker compose -p "$COMPOSE_PROJECT_NAME" build
+
+      - name: Verify non-root user and /data permissions
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" run --rm --entrypoint python lite - <<'PY'
+          import os, stat
+          uid = os.getuid()
+          assert uid == 10001, f"Expected UID 10001, got {uid}"
+          mode = stat.S_IMODE(os.stat("/data").st_mode)
+          assert os.access("/data", os.R_OK | os.W_OK | os.X_OK), "/data is not rwx by UID 10001"
+          print(f"Non-root UID={uid}, /data mode={oct(mode)}")
+          PY
+
+      - name: Verify missing persistent database blocks startup
+        run: |
+          set +e
+          docker compose -p "$COMPOSE_PROJECT_NAME" run --rm --entrypoint python lite run.py > "$RUNNER_TEMP/missing-db.log" 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "ERROR: Container started despite missing initialized database"
+            exit 1
+          fi
+          echo "Confirmed startup refused without initialized database (exit=$status)."
+
+      - name: Initialize synthetic owner and test lifecycle
+        run: |
+          set -euo pipefail
+          set +x
+          WORKDIR="$RUNNER_TEMP/docker-verify"
+          BACKUP_DIR="$WORKDIR/backups"
+          mkdir -p -m 777 "$BACKUP_DIR"
+
+          TEST_USER="ci_owner"
+          TEST_PASS=$(python3 -c 'import secrets; print("CiTest!" + secrets.token_hex(12))')
+          echo "Starting owner initialization with disposable credentials..."
+          printf "%s\n%s\n" "$TEST_PASS" "$TEST_PASS" | \
+            docker compose -p "$COMPOSE_PROJECT_NAME" run --rm -T lite \
+              python scripts/init_owner.py --username "$TEST_USER"
+
+          docker compose -p "$COMPOSE_PROJECT_NAME" up -d
+
+          # Verify port binding is loopback only
+          PORT_BINDING=$(docker compose -p "$COMPOSE_PROJECT_NAME" port lite 8080)
+          echo "Published port binding: $PORT_BINDING"
+          case "$PORT_BINDING" in
+            127.0.0.1:8080) ;;
+            *) echo "ERROR: Unexpected port binding: $PORT_BINDING"; exit 1 ;;
+          esac
+
+          # Wait for /health endpoint
+          for i in $(seq 1 30); do
+            if python3 -c 'import http.client, json, sys; c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=2); c.request("GET", "/health"); r = c.getresponse(); d = json.loads(r.read(256)); sys.exit(0 if r.status == 200 and d == {"status": "ok"} else 1)' 2>/dev/null; then
+              echo "Health endpoint OK on attempt $i."
+              break
+            fi
+            sleep 1
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: Health endpoint failed to respond."
+              docker compose -p "$COMPOSE_PROJECT_NAME" logs
+              exit 1
+            fi
+          done
+
+          # Exercise login, upload, offline search, persist cookie for post-restore check
+          COOKIE_JAR="$WORKDIR/cookies.txt"
+          TEST_PASS="$TEST_PASS" TEST_USER="$TEST_USER" COOKIE_JAR="$COOKIE_JAR" python3 - <<'PY'
+          import http.cookiejar, json, os, re, urllib.parse, urllib.request
+
+          base = "http://127.0.0.1:8080"
+          cj = http.cookiejar.MozillaCookieJar(os.environ["COOKIE_JAR"])
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+          def get_api_csrf(html: str) -> str:
+              m = re.search(r'name="csrf-token"\s+content="([^"]+)"', html)
+              assert m, "CSRF meta token not found"
+              return m.group(1)
+
+          data = urllib.parse.urlencode({
+              "username": os.environ["TEST_USER"],
+              "password": os.environ["TEST_PASS"],
+          }).encode("utf-8")
+          resp = opener.open(urllib.request.Request(f"{base}/login", data=data, method="POST"))
+          assert resp.status == 200, f"Login failed: {resp.status}"
+          index_html = resp.read().decode("utf-8")
+          api_csrf = get_api_csrf(index_html)
+
+          # Upload synthetic document
+          boundary = "----CiBoundary7MA4YWxkTrZu0gW"
+          body = (
+              f"--{boundary}\r\n"
+              'Content-Disposition: form-data; name="file"; filename="ci_beacon.txt"\r\n'
+              "Content-Type: text/plain\r\n\r\n"
+              "Harbor beacon delta-42 operates on channel 19.\r\n"
+              f"--{boundary}--\r\n"
+          ).encode("utf-8")
+          upload_req = urllib.request.Request(
+              f"{base}/api/documents",
+              data=body,
+              headers={
+                  "Content-Type": f"multipart/form-data; boundary={boundary}",
+                  "X-CSRF-Token": api_csrf,
+              },
+              method="POST",
+          )
+          upload_resp = opener.open(upload_req)
+          assert upload_resp.status in (200, 201), f"Upload failed: {upload_resp.status}"
+
+          # Offline search
+          search_req = urllib.request.Request(
+              f"{base}/api/search",
+              data=json.dumps({"question": "What channel does delta-42 use?"}).encode("utf-8"),
+              headers={"Content-Type": "application/json", "X-CSRF-Token": api_csrf},
+              method="POST",
+          )
+          search_data = json.loads(opener.open(search_req).read().decode("utf-8"))
+          assert search_data.get("results") or search_data.get("sources"), "Expected search results"
+          cj.save(ignore_discard=True, ignore_expires=True)
+          print("Authenticated upload and offline search verified.")
+          PY
+
+          # Verify persistence across container recreation (keep volume)
+          docker compose -p "$COMPOSE_PROJECT_NAME" down
+          docker compose -p "$COMPOSE_PROJECT_NAME" up -d
+          for i in $(seq 1 30); do
+            if docker compose -p "$COMPOSE_PROJECT_NAME" exec -T lite python scripts/health.py >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          COOKIE_JAR="$COOKIE_JAR" python3 - <<'PY'
+          import http.cookiejar, json, os, urllib.request
+          cj = http.cookiejar.MozillaCookieJar(os.environ["COOKIE_JAR"])
+          cj.load(ignore_discard=True, ignore_expires=True)
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+          docs = json.loads(opener.open("http://127.0.0.1:8080/api/documents").read().decode("utf-8"))
+          items = docs.get("documents", docs) if isinstance(docs, dict) else docs
+          assert any("ci_beacon.txt" in str(item) for item in items), "Document missing after recreation"
+          print("Persistence after container recreation verified.")
+          PY
+
+          # Export live backup snapshot
+          docker compose -p "$COMPOSE_PROJECT_NAME" run --rm -v "$BACKUP_DIR:/export" lite \
+            python scripts/backup.py /export
+          SNAPSHOT=$(find "$BACKUP_DIR" -maxdepth 1 -name '*.sqlite3' | head -n 1)
+          test -n "$SNAPSHOT"
+          echo "Backup snapshot created."
+
+          # Stop container, perform offline restore with --replace
+          docker compose -p "$COMPOSE_PROJECT_NAME" stop
+          docker compose -p "$COMPOSE_PROJECT_NAME" run --rm -v "$SNAPSHOT:/import.sqlite3:ro" lite \
+            python scripts/restore.py /import.sqlite3 --replace
+          docker compose -p "$COMPOSE_PROJECT_NAME" up -d
+          for i in $(seq 1 30); do
+            if docker compose -p "$COMPOSE_PROJECT_NAME" exec -T lite python scripts/health.py >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          # Confirm old session is invalidated and fresh login retrieves restored document
+          TEST_PASS="$TEST_PASS" TEST_USER="$TEST_USER" COOKIE_JAR="$COOKIE_JAR" python3 - <<'PY'
+          import http.cookiejar, json, os, re, urllib.error, urllib.parse, urllib.request
+
+          base = "http://127.0.0.1:8080"
+          old_cj = http.cookiejar.MozillaCookieJar(os.environ["COOKIE_JAR"])
+          old_cj.load(ignore_discard=True, ignore_expires=True)
+          old_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(old_cj))
+          try:
+              old_opener.open(f"{base}/api/documents")
+              raise AssertionError("Old session should be invalidated after restore")
+          except urllib.error.HTTPError as exc:
+              assert exc.code == 401, f"Expected 401 for invalidated session, got {exc.code}"
+          print("Confirmed restored session invalidation (HTTP 401).")
+
+          cj = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+          data = urllib.parse.urlencode({
+              "username": os.environ["TEST_USER"],
+              "password": os.environ["TEST_PASS"],
+          }).encode("utf-8")
+          index_html = opener.open(urllib.request.Request(f"{base}/login", data=data, method="POST")).read().decode("utf-8")
+          api_csrf = re.search(r'name="csrf-token"\s+content="([^"]+)"', index_html).group(1)
+          search_req = urllib.request.Request(
+              f"{base}/api/search",
+              data=json.dumps({"question": "delta-42"}).encode("utf-8"),
+              headers={"Content-Type": "application/json", "X-CSRF-Token": api_csrf},
+              method="POST",
+          )
+          search_data = json.loads(opener.open(search_req).read().decode("utf-8"))
+          assert search_data.get("results") or search_data.get("sources"), "Document missing after restore"
+          print("Verified document retrieval after restore.")
+          PY
+
+          # Verify native-to-container migration into a fresh Compose volume
+          # Snapshot is already owned by UID 10001 (mode 0600), so no chmod is needed.
+          docker compose -p "$COMPOSE_PROJECT_NAME" down
+          docker compose -p "$MIGRATION_PROJECT_NAME" run --rm -v "$SNAPSHOT:/import.sqlite3:ro" lite \
+            python scripts/restore.py /import.sqlite3
+          docker compose -p "$MIGRATION_PROJECT_NAME" run --rm lite python scripts/diagnose.py
+          echo "Verified migration restore into fresh container volume."
+
+      - name: Clean up disposable resources
+        if: always()
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" down -v --remove-orphans || true
+          docker compose -p "$MIGRATION_PROJECT_NAME" down -v --remove-orphans || true
+          rm -rf "$RUNNER_TEMP/docker-verify" "$RUNNER_TEMP/missing-db.log" || true
