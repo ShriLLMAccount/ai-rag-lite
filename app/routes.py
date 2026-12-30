@@ -20,7 +20,7 @@ from flask import (
 )
 
 from app.storage import storage_status
-from app.services.grounding import recent_questions, safe_previous, weak_evidence
+from app.services.grounding import recent_questions, safe_previous, scope_fingerprint, weak_evidence
 from app.services.citations import citation_labels
 from app.auth import (
     SESSION_COOKIE_NAME,
@@ -47,9 +47,11 @@ from app.services.conversations import (
     create_conversation,
     delete_conversation,
     get_conversation,
+    get_conversation_scope,
     get_messages,
     list_conversations,
     maybe_update_title_from_question,
+    set_conversation_scope,
 )
 from app.services.documents import (
     DocumentValidationError,
@@ -58,6 +60,19 @@ from app.services.documents import (
     get_document_summary,
     ingest_document,
     list_documents,
+)
+from app.services.folders import (
+    FolderConflictError,
+    FolderNotFoundError,
+    FolderValidationError,
+    create_folder,
+    delete_folder,
+    get_folder,
+    get_folder_document_ids,
+    list_folder_tree,
+    move_documents,
+    move_folder,
+    rename_folder,
 )
 from app.services.preview_store import PreviewRecord, PreviewStore
 from app.services.retrieval import RetrievedChunk, retrieve_chunks, revalidate_chunks
@@ -142,13 +157,55 @@ def _check_path_ids():
     # Validate digit length before conversion, including inputs beyond
     # Python's integer-string limit and SQLite's signed rowid range.
     for key, value in (request.view_args or {}).items():
-        if key in ("doc_id", "conv_id"):
+        if key in ("doc_id", "conv_id", "folder_id"):
             if not value.isascii() or not value.isdecimal() or len(value) > 19:
                 abort(400)
             number = int(value)
             if not 0 < number < 2**63:
                 abort(400)
             request.view_args[key] = number
+
+
+def _parse_doc_id_list(raw_ids: Any, *, field_name: str = "document_ids") -> tuple[list[int] | None, str | None]:
+    """Strictly validate and deduplicate a list of positive integer document IDs."""
+    if not isinstance(raw_ids, list):
+        return None, f"{field_name} must be a list of positive integers."
+    if len(raw_ids) > 10000:
+        return None, f"Too many IDs in {field_name}."
+    clean: list[int] = []
+    seen: set[int] = set()
+    for item in raw_ids:
+        if isinstance(item, bool) or not isinstance(item, int) or not 0 < item < 2**63:
+            return None, f"Invalid ID in {field_name}."
+        if item not in seen:
+            seen.add(item)
+            clean.append(item)
+    return clean, None
+
+
+def _existing_doc_ids(conn: sqlite3.Connection, ids: list[int]) -> set[int]:
+    existing: set[int] = set()
+    for i in range(0, len(ids), 500):
+        batch = ids[i : i + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows = conn.execute(
+            f"SELECT id FROM documents WHERE id IN ({placeholders})",
+            tuple(batch),
+        ).fetchall()
+        existing.update(int(r["id"]) for r in rows)
+    return existing
+
+
+def _parse_folder_filter() -> tuple[int | None, bool]:
+    raw = request.args.get("folder_id", "").strip()
+    if not raw:
+        return None, False
+    if raw == "root":
+        return None, True
+    val, err = _parse_int_strict(raw, "folder_id")
+    if err or val is None:
+        abort(400)
+    return val, False
 
 
 def _number(key, default=None, maximum=2**63 - 1):
@@ -165,12 +222,22 @@ def _library_page(documents, prefix="", size=20):
     query = term.casefold()
     page = _number(prefix + "page", 1)
     uid = g.session.user_id
+    folder_id = None
+    unfiled_only = False
     if documents:
+        folder_id, unfiled_only = _parse_folder_filter()
         total = g.db.execute("SELECT count(*) FROM documents").fetchone()[0]
+        where = ["(? = '' OR instr(casefold(title), ?) OR instr(casefold(original_name), ?))"]
+        params: list[Any] = [query, query, query]
+        if unfiled_only:
+            where.append("folder_id IS NULL")
+        elif folder_id is not None:
+            where.append("folder_id = ?")
+            params.append(folder_id)
         count = g.db.execute(
-            "SELECT count(*) FROM documents WHERE instr(casefold(title), ?) OR instr(casefold(original_name), ?)",
-            (query, query),
-        ).fetchone()[0] if query else total
+            f"SELECT count(*) FROM documents WHERE {' AND '.join(where)}",
+            tuple(params),
+        ).fetchone()[0]
     else:
         total = g.db.execute("SELECT count(*) FROM conversations WHERE user_id=?", (uid,)).fetchone()[0]
         count = g.db.execute(
@@ -179,9 +246,15 @@ def _library_page(documents, prefix="", size=20):
         ).fetchone()[0] if query else total
     pages = max(1, (count + size - 1) // size)
     page = min(page, pages)
-    opts = dict(limit=size, offset=(page - 1) * size, query=query)
+    opts: dict[str, Any] = dict(limit=size, offset=(page - 1) * size, query=query)
+    if documents:
+        opts["folder_id"] = folder_id
+        opts["unfiled_only"] = unfiled_only
     rows = list_documents(g.db, **opts) if documents else list_conversations(g.db, uid, **opts)
-    return rows, dict(total=total, matches=count, page=page, pages=pages, q=term, limit=size)
+    meta = dict(total=total, matches=count, page=page, pages=pages, q=term, limit=size)
+    if documents:
+        meta["folder_id"] = "root" if unfiled_only else folder_id
+    return rows, meta
 
 
 @main_bp.route("/health", methods=["GET"])
@@ -256,10 +329,24 @@ def index():
     if active_conv is None and chats["total"]:
         latest = list_conversations(conn, session.user_id, limit=1)
         active_conv = latest[0] if latest else None
+    active_scope = None
     if active_conv is not None:
         messages = get_messages(conn, session.user_id, active_conv.id)
         total_messages = count_messages(conn, session.user_id, active_conv.id)
         omitted_messages = max(0, total_messages - len(messages))
+        active_scope = get_conversation_scope(conn, session.user_id, active_conv.id)
+    last_q = recent_questions(conn, active_conv.id) if active_conv is not None else []
+    last_question_scope_hash = last_q[0][2] if last_q else None
+    if active_scope is None:
+        active_scope = {
+            "scope_mode": "all",
+            "document_ids": None,
+            "active_document_ids": None,
+            "missing_count": 0,
+            "total_documents": docs["total"],
+        }
+
+    folder_tree = list_folder_tree(conn)
 
     selected_provider_name = prefs.get("provider", "mock")
     provider_statuses = registry.statuses()
@@ -276,6 +363,9 @@ def index():
         csrf_token=session.csrf_token,
         conversations=conversations, chats=chats, docs=docs,
         active_conv=active_conv,
+        active_scope=active_scope,
+        last_question_scope_hash=last_question_scope_hash,
+        folder_tree=folder_tree,
         messages=messages,
         total_messages=total_messages,
         omitted_messages=omitted_messages,
@@ -376,6 +466,197 @@ def api_delete_conversation(conv_id: int):
     return jsonify({"deleted": True})
 
 
+@main_bp.route("/api/conversations/<conv_id>/scope", methods=["GET"])
+@login_required
+def api_get_conversation_scope(conv_id: int):
+    scope = get_conversation_scope(g.db, g.session.user_id, conv_id)
+    if scope is None:
+        return jsonify({"error": "Conversation not found."}), 404
+    return jsonify(scope)
+
+
+@main_bp.route("/api/conversations/<conv_id>/scope", methods=["PUT"])
+@login_required
+@csrf_required
+def api_set_conversation_scope(conv_id: int):
+    data = _get_json_body()
+    scope_mode = data.get("scope_mode")
+    if scope_mode not in ("all", "selected"):
+        return jsonify({"error": "scope_mode must be 'all' or 'selected'."}), 400
+    clean_ids: list[int] | None = None
+    if scope_mode == "selected":
+        raw_ids = data.get("document_ids", [])
+        clean_ids, err = _parse_doc_id_list(raw_ids)
+        if err or clean_ids is None:
+            return jsonify({"error": err or "Invalid document_ids."}), 400
+        if clean_ids:
+            existing = _existing_doc_ids(g.db, clean_ids)
+            missing = [did for did in clean_ids if did not in existing]
+            if missing:
+                return jsonify({"error": "One or more selected documents do not exist."}), 404
+    scope = set_conversation_scope(g.db, g.session.user_id, conv_id, scope_mode, clean_ids)
+    if scope is None:
+        return jsonify({"error": "Conversation not found."}), 404
+    return jsonify(scope)
+
+
+@main_bp.route("/api/folders", methods=["GET"])
+@login_required
+def api_list_folders():
+    return jsonify(list_folder_tree(g.db))
+
+
+@main_bp.route("/api/folders", methods=["POST"])
+@login_required
+@csrf_required
+def api_create_folder():
+    data = _get_json_body()
+    name = data.get("name")
+    raw_parent = data.get("parent_id")
+    parent_id = None
+    if raw_parent is not None and raw_parent != "":
+        parent_id, err = _parse_int_strict(raw_parent, "parent_id")
+        if err:
+            return jsonify({"error": err}), 400
+    try:
+        folder = create_folder(g.db, name, parent_id=parent_id)
+    except FolderNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except FolderConflictError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except FolderValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"folder": asdict(folder)}), 201
+
+
+@main_bp.route("/api/folders/<folder_id>", methods=["PATCH"])
+@login_required
+@csrf_required
+def api_update_folder(folder_id: int):
+    data = _get_json_body()
+    folder = get_folder(g.db, folder_id)
+    if folder is None:
+        return jsonify({"error": "Folder not found."}), 404
+    try:
+        if "parent_id" in data:
+            raw_parent = data["parent_id"]
+            if raw_parent is None or raw_parent == "":
+                new_parent_id = None
+            else:
+                new_parent_id, err = _parse_int_strict(raw_parent, "parent_id")
+                if err:
+                    return jsonify({"error": err}), 400
+            folder = move_folder(g.db, folder_id, new_parent_id)
+        if "name" in data:
+            folder = rename_folder(g.db, folder_id, data["name"])
+    except FolderNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except FolderConflictError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except FolderValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"folder": asdict(folder)})
+
+
+@main_bp.route("/api/folders/<folder_id>", methods=["DELETE"])
+@login_required
+@csrf_required
+def api_delete_folder(folder_id: int):
+    try:
+        result = delete_folder(g.db, folder_id)
+    except FolderNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except FolderConflictError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"deleted": True, **result})
+
+
+@main_bp.route("/api/folders/<folder_id>/document-ids", methods=["GET"])
+@login_required
+def api_folder_document_ids(folder_id: int):
+    recursive_raw = request.args.get("recursive", "1").strip().lower()
+    recursive = recursive_raw not in ("0", "false", "no")
+    try:
+        doc_ids = get_folder_document_ids(g.db, folder_id, recursive=recursive)
+    except FolderNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify({"folder_id": folder_id, "recursive": recursive, "document_ids": doc_ids})
+
+
+@main_bp.route("/api/documents/all-ids", methods=["GET"])
+@login_required
+def api_all_document_ids():
+    """Return lightweight list of all document IDs and metadata for the retrieval selector."""
+    term = request.args.get("q", "").strip()
+    if len(term) > 120 or "\x00" in term:
+        abort(400)
+    query = term.casefold()
+    rows = g.db.execute(
+        """
+        SELECT id, title, folder_id
+        FROM documents
+        WHERE ? = '' OR instr(casefold(title), ?) OR instr(casefold(original_name), ?)
+        ORDER BY title COLLATE NOCASE ASC, id ASC
+        """,
+        (query, query, query),
+    ).fetchall()
+    return jsonify({
+        "documents": [
+            {
+                "id": int(r["id"]),
+                "title": str(r["title"]),
+                "folder_id": int(r["folder_id"]) if r["folder_id"] is not None else None,
+            }
+            for r in rows
+        ],
+        "total": len(rows),
+    })
+
+
+@main_bp.route("/api/documents/move", methods=["POST"])
+@login_required
+@csrf_required
+def api_move_documents():
+    data = _get_json_body()
+    doc_ids, err = _parse_doc_id_list(data.get("document_ids"))
+    if err or not doc_ids:
+        return jsonify({"error": err or "Select at least one document to move."}), 400
+    raw_folder = data.get("folder_id")
+    folder_id = None
+    if raw_folder is not None and raw_folder != "":
+        folder_id, ferr = _parse_int_strict(raw_folder, "folder_id")
+        if ferr:
+            return jsonify({"error": ferr}), 400
+    try:
+        moved = move_documents(g.db, doc_ids, folder_id)
+    except FolderNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify({"moved": moved, "folder_id": folder_id})
+
+
+@main_bp.route("/api/documents/<doc_id>", methods=["PATCH"])
+@login_required
+@csrf_required
+def api_update_document(doc_id: int):
+    if get_document_summary(g.db, doc_id) is None:
+        return jsonify({"error": "Document not found."}), 404
+    data = _get_json_body()
+    if "folder_id" not in data:
+        return jsonify({"error": "No supported fields provided."}), 400
+    raw_folder = data["folder_id"]
+    folder_id = None
+    if raw_folder is not None and raw_folder != "":
+        folder_id, ferr = _parse_int_strict(raw_folder, "folder_id")
+        if ferr:
+            return jsonify({"error": ferr}), 400
+    try:
+        move_documents(g.db, [doc_id], folder_id)
+    except FolderNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    doc = get_document_summary(g.db, doc_id)
+    return jsonify({"document": asdict(doc)})
+
+
 @main_bp.route("/api/documents", methods=["GET"])
 @login_required
 def api_list_documents():
@@ -395,6 +676,12 @@ def api_upload_document():
     title = (request.form.get("title") or "").strip() or None
     if title and ("\x00" in title or len(title) > 120):
         abort(400)
+    raw_folder = (request.form.get("folder_id") or "").strip()
+    folder_id = None
+    if raw_folder and raw_folder != "root":
+        folder_id, ferr = _parse_int_strict(raw_folder, "folder_id")
+        if ferr:
+            return jsonify({"error": ferr}), 400
     raw_bytes = uploaded.read(cfg.max_upload_bytes + 1)
     try:
         doc = ingest_document(
@@ -402,6 +689,7 @@ def api_upload_document():
             filename=uploaded.filename,
             raw_bytes=raw_bytes,
             title=title,
+            folder_id=folder_id,
             chunk_size=cfg.chunk_size,
             chunk_overlap=cfg.chunk_overlap,
             max_upload_bytes=cfg.max_upload_bytes,
@@ -471,7 +759,45 @@ def api_search():
     if doc_err:
         return jsonify({"error": doc_err}), 400
 
-    if document_id is not None and get_document_summary(conn, document_id) is None:
+    # Resolve multi-document scope strictly.
+    total_document_count = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
+    scope_mode = "all"
+    scoped_doc_ids: list[int] | None = None
+    explicit_scope = False
+
+    if "scope_mode" in data:
+        if data["scope_mode"] not in ("all", "selected"):
+            return jsonify({"error": "scope_mode must be 'all' or 'selected'."}), 400
+        scope_mode = data["scope_mode"]
+        explicit_scope = True
+
+    if "document_ids" in data and data["document_ids"] is not None:
+        parsed_ids, ids_err = _parse_doc_id_list(data["document_ids"])
+        if ids_err or parsed_ids is None:
+            return jsonify({"error": ids_err or "Invalid document_ids."}), 400
+        scope_mode = "selected"
+        scoped_doc_ids = parsed_ids
+        explicit_scope = True
+    elif scope_mode == "selected":
+        # Explicitly selected mode without document_ids means empty selection.
+        scoped_doc_ids = []
+    elif document_id is not None:
+        scope_mode = "selected"
+        scoped_doc_ids = [document_id]
+        explicit_scope = True
+    elif not explicit_scope and conv_id is not None:
+        saved_scope = get_conversation_scope(conn, session.user_id, conv_id)
+        if saved_scope and saved_scope["scope_mode"] == "selected":
+            scope_mode = "selected"
+            scoped_doc_ids = saved_scope["active_document_ids"]
+
+    if scope_mode == "selected":
+        if not scoped_doc_ids:
+            return jsonify({"error": "Select at least one document to search."}), 400
+        existing = _existing_doc_ids(conn, scoped_doc_ids)
+        if len(existing) != len(scoped_doc_ids):
+            return jsonify({"error": "One or more selected documents no longer exist. Update your selection."}), 404
+    elif document_id is not None and get_document_summary(conn, document_id) is None:
         return jsonify({"error": "Selected document no longer exists."}), 404
 
     prefs = get_all_preferences(conn)
@@ -485,22 +811,39 @@ def api_search():
     follow = data.get("follow_up", False)
     if not isinstance(follow, bool):
         abort(400)
+    current_scope_hash = scope_fingerprint(
+        scope_mode, scoped_doc_ids if scope_mode == "selected" else None
+    )
     previous = recent_questions(conn, conv_id) if follow and conv_id else []
-    if follow and (not previous or not safe_previous(previous[0][1], (cfg.secret_key, cfg.gemini_api_key))):
-        return jsonify(error="No eligible previous question. Uncheck follow-up and restate the topic."), 400
+    if follow:
+        if not previous or not safe_previous(previous[0][1], (cfg.secret_key, cfg.gemini_api_key)):
+            return jsonify(error="No eligible previous question. Uncheck follow-up and restate the topic."), 400
+        prev_scope_hash = previous[0][2]
+        if prev_scope_hash is None or prev_scope_hash != current_scope_hash:
+            return jsonify(
+                error="Previous question used a different or unknown document scope. Uncheck follow-up and restate the topic."
+            ), 409
     query = (previous[0][1] + " " + question)[-cfg.max_question_chars:] if follow else question
-    chunks = retrieve_chunks(conn, query, top_k=top_k, document_id=document_id)
+    chunks = retrieve_chunks(
+        conn,
+        query,
+        top_k=top_k,
+        document_ids=scoped_doc_ids if scope_mode == "selected" else None,
+    )
     weak = weak_evidence(question, chunks)
+    selected_count = len(scoped_doc_ids) if scope_mode == "selected" and scoped_doc_ids is not None else total_document_count
+    contributing_count = len({c.document_id for c in chunks})
     if chunks:
         offline_text = (
-            f"Offline search found {len(chunks)} matching excerpt"
-            f"{'s' if len(chunks) != 1 else ''}. "
+            f"SQLite search found {len(chunks)} matching excerpt"
+            f"{'s' if len(chunks) != 1 else ''} from {contributing_count} document"
+            f"{'s' if contributing_count != 1 else ''}. "
             "Review the retrieved sources below, or preview and confirm AI generation if desired."
         )
     else:
         offline_text = (
-            "No relevant document excerpts were found for this question. "
-            "Try different keywords or upload relevant .txt/.md documents."
+            "No relevant document excerpts were found for this question in the selected scope. "
+            "Try different keywords or adjust your document selection."
         )
 
     if weak:
@@ -510,10 +853,16 @@ def api_search():
         # Retrieve without holding the writer lock, then validate and save together.
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            if document_id is not None and get_document_summary(conn, document_id) is None:
-                raise SourceConflictError("Selected document was deleted during search.")
+            if scope_mode == "selected" and scoped_doc_ids:
+                existing_now = _existing_doc_ids(conn, scoped_doc_ids)
+                if len(existing_now) != len(scoped_doc_ids):
+                    raise SourceConflictError("One or more selected documents were deleted during search.")
+            created_new_conv = False
             if conv_id is None:
                 conv_id = create_conversation(conn, session.user_id).id
+                created_new_conv = True
+            if created_new_conv and scope_mode == "selected":
+                set_conversation_scope(conn, session.user_id, conv_id, "selected", scoped_doc_ids)
             if follow and recent_questions(conn, conv_id) != previous:
                 return jsonify(error="Conversation changed. Repeat your search."), 409
             maybe_update_title_from_question(conn, session.user_id, conv_id, question)
@@ -524,6 +873,7 @@ def api_search():
                 role="user",
                 mode="question",
                 content=question,
+                scope_hash=current_scope_hash,
             )
 
             assistant_msg_id = add_message(
@@ -550,6 +900,11 @@ def api_search():
         "previous_id": previous[0][0] if follow else None,
         "mode": "offline_search",
         "content": offline_text,
+        "scope_mode": scope_mode,
+        "scope_hash": current_scope_hash,
+        "selected_document_count": selected_count,
+        "contributing_document_count": contributing_count,
+        "total_document_count": total_document_count,
         "sources": [_serialize_chunk(c) for c in chunks],
     })
 
@@ -682,6 +1037,53 @@ def api_inference_preview():
                                     for value in (cfg.secret_key, cfg.gemini_api_key)):
         return jsonify(error="A server secret was detected. Remove it before previewing."), 400
 
+    # Enforce scope membership on previewed chunks.
+    total_document_count = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
+    preview_scope_mode = "all"
+    preview_scope_ids: tuple[int, ...] | None = None
+    if "scope_mode" in data:
+        if data["scope_mode"] not in ("all", "selected"):
+            return jsonify({"error": "scope_mode must be 'all' or 'selected'."}), 400
+        preview_scope_mode = data["scope_mode"]
+    if "document_ids" in data and data["document_ids"] is not None:
+        parsed_ids, ids_err = _parse_doc_id_list(data["document_ids"])
+        if ids_err or parsed_ids is None:
+            return jsonify({"error": ids_err or "Invalid document_ids."}), 400
+        preview_scope_mode = "selected"
+        preview_scope_ids = tuple(sorted(parsed_ids))
+    elif preview_scope_mode == "selected":
+        preview_scope_ids = ()
+    else:
+        saved_scope = get_conversation_scope(conn, session.user_id, conv_id)
+        if saved_scope and saved_scope["scope_mode"] == "selected":
+            preview_scope_mode = "selected"
+            preview_scope_ids = tuple(saved_scope["active_document_ids"])
+
+    if preview_scope_mode == "selected":
+        allowed_doc_set = set(preview_scope_ids or ())
+        if not allowed_doc_set:
+            return jsonify({"error": "Select at least one document before previewing inference."}), 400
+        if any(c.document_id not in allowed_doc_set for c in revalidated):
+            return jsonify({
+                "error": "One or more excerpts belong to documents outside the selected scope. Run a fresh search."
+            }), 409
+
+    # Verify follow-up previous question matches the current preview scope (fail closed).
+    if turns:
+        preview_scope_hash = scope_fingerprint(preview_scope_mode, preview_scope_ids)
+        curr_hash = turns[0][2]
+        prev_hash = turns[1][2]
+        if prev_hash is None or curr_hash is None or prev_hash != curr_hash or curr_hash != preview_scope_hash:
+            return jsonify({
+                "error": "Previous question used a different or unknown document scope. Search again without follow-up."
+            }), 409
+
+    selected_document_count = (
+        len(preview_scope_ids) if preview_scope_mode == "selected" and preview_scope_ids is not None
+        else total_document_count
+    )
+    contributing_document_count = len({c.document_id for c in revalidated})
+
     record = preview_store.create(
         token_hash=session.token_hash,
         user_id=session.user_id,
@@ -697,6 +1099,8 @@ def api_inference_preview():
         evidence_texts=tuple(c.excerpt for c in revalidated),
         system_instruction=context.system_instruction,
         max_output_tokens=max_tokens,
+        scope_mode=preview_scope_mode,
+        scope_document_ids=preview_scope_ids,
     )
 
     return jsonify({
@@ -711,6 +1115,10 @@ def api_inference_preview():
             "previous": turns[1][1] if turns else "",
             "weak_evidence": weak_evidence(question, revalidated),
             "system_instruction": record.system_instruction,
+            "scope_mode": preview_scope_mode,
+            "selected_document_count": selected_document_count,
+            "contributing_document_count": contributing_document_count,
+            "total_document_count": total_document_count,
             "excerpts": [
                 {
                     "source_label": ex.source_label,
@@ -866,6 +1274,13 @@ def api_inference_confirm():
                 rank_score=0.0,
             )
         )
+
+    if record.scope_mode == "selected":
+        allowed_doc_set = set(record.scope_document_ids or ())
+        if any(c.document_id not in allowed_doc_set for c in revalidated):
+            return jsonify({
+                "error": "One or more previewed source excerpts fall outside the previewed document scope."
+            }), 409
 
     if record.turns and tuple(recent_questions(conn, conv_id)) != record.turns:
         return jsonify(error="Follow-up context changed. Search and preview again."), 409

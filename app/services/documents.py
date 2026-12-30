@@ -33,6 +33,7 @@ class DocumentSummary:
     byte_size: int
     chunk_count: int
     created_at: str
+    folder_id: int | None = None
 
 
 def _sanitize_display_name(raw_name: str) -> str:
@@ -101,6 +102,7 @@ def ingest_document(
     filename: str,
     raw_bytes: bytes,
     title: str | None = None,
+    folder_id: int | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     max_upload_bytes: int = MAX_UPLOAD_BYTES,
@@ -121,6 +123,10 @@ def ingest_document(
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if folder_id is not None:
+            folder_row = conn.execute("SELECT 1 FROM folders WHERE id = ?", (folder_id,)).fetchone()
+            if not folder_row:
+                raise DocumentValidationError("Target folder does not exist.")
         existing = conn.execute(
             "SELECT id, title FROM documents WHERE sha256 = ? ORDER BY id LIMIT 1", (digest,)
         ).fetchone()
@@ -130,10 +136,10 @@ def ingest_document(
             )
         cursor = conn.execute(
             """
-            INSERT INTO documents(title, original_name, file_ext, byte_size, sha256, content, chunk_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO documents(title, original_name, file_ext, byte_size, sha256, content, chunk_count, created_at, folder_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (doc_title, sanitized_name, ext, len(raw_bytes), digest, text, len(chunks), now),
+            (doc_title, sanitized_name, ext, len(raw_bytes), digest, text, len(chunks), now, folder_id),
         )
         doc_id = int(cursor.lastrowid)
 
@@ -166,22 +172,39 @@ def ingest_document(
         byte_size=len(raw_bytes),
         chunk_count=len(chunks),
         created_at=now,
+        folder_id=folder_id,
     )
 
 
-def list_documents(conn: sqlite3.Connection, *, limit: int = 100, offset: int = 0, query: str = "") -> list[DocumentSummary]:
+def list_documents(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+    query: str = "",
+    folder_id: int | None = None,
+    unfiled_only: bool = False,
+) -> list[DocumentSummary]:
     """List documents without loading full document text into memory."""
     bounded_limit = max(1, min(limit, 500))
     bounded_offset = max(0, offset)
+    where_clauses = ["(? = '' OR instr(casefold(title), ?) OR instr(casefold(original_name), ?))"]
+    params: list = [query, query, query]
+    if unfiled_only:
+        where_clauses.append("folder_id IS NULL")
+    elif folder_id is not None:
+        where_clauses.append("folder_id = ?")
+        params.append(folder_id)
+    params.extend([bounded_limit, bounded_offset])
     rows = conn.execute(
-        """
-        SELECT id, title, original_name, file_ext, byte_size, chunk_count, created_at
+        f"""
+        SELECT id, title, original_name, file_ext, byte_size, chunk_count, created_at, folder_id
         FROM documents
-        WHERE ? = '' OR instr(casefold(title), ?) OR instr(casefold(original_name), ?)
+        WHERE {' AND '.join(where_clauses)}
         ORDER BY created_at DESC, id DESC
         LIMIT ? OFFSET ?
         """,
-        (query, query, query, bounded_limit, bounded_offset),
+        tuple(params),
     ).fetchall()
     return [
         DocumentSummary(
@@ -192,6 +215,7 @@ def list_documents(conn: sqlite3.Connection, *, limit: int = 100, offset: int = 
             byte_size=int(row["byte_size"]),
             chunk_count=int(row["chunk_count"]),
             created_at=str(row["created_at"]),
+            folder_id=int(row["folder_id"]) if row["folder_id"] is not None else None,
         )
         for row in rows
     ]
@@ -200,7 +224,7 @@ def list_documents(conn: sqlite3.Connection, *, limit: int = 100, offset: int = 
 def get_document_summary(conn: sqlite3.Connection, document_id: int) -> DocumentSummary | None:
     row = conn.execute(
         """
-        SELECT id, title, original_name, file_ext, byte_size, chunk_count, created_at
+        SELECT id, title, original_name, file_ext, byte_size, chunk_count, created_at, folder_id
         FROM documents
         WHERE id = ?
         """,
@@ -216,6 +240,7 @@ def get_document_summary(conn: sqlite3.Connection, document_id: int) -> Document
         byte_size=int(row["byte_size"]),
         chunk_count=int(row["chunk_count"]),
         created_at=str(row["created_at"]),
+        folder_id=int(row["folder_id"]) if row["folder_id"] is not None else None,
     )
 
 

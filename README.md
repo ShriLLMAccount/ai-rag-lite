@@ -26,18 +26,19 @@ app/
   app.py / config.py        (see below)
   __init__.py               Flask app factory, security headers, DB lifecycle
   config.py                 Environment config, private data dir, secret key mgmt
-  database.py               SQLite + FTS5 probe, versioned schema v1, preferences
-  maintenance.py            Online backup, verified offline restore, instance lock
+  database.py               SQLite + FTS5 probe, versioned schema v2 & v1->v2 migration, preferences
+  maintenance.py            Online backup, verified offline restore (incl. legacy v1 migration), instance lock
   storage.py                Startup database guard and Settings storage estimates
   auth.py                   scrypt hashing, sessions, CSRF, throttling, host check
   routes.py                 HTML pages and JSON API routes
   services/
     chunking.py             Deterministic overlapping text chunker
-    documents.py            Upload validation, transactional ingest/delete
-    retrieval.py            Safe FTS5 + BM25 search & source revalidation
+    folders.py              Virtual nested folders, cycle prevention, recursive IDs, bulk moves
+    documents.py            Upload validation, transactional ingest/delete, folder assignment
+    retrieval.py            Safe FTS5 + BM25 search, multi-doc scope isolation (>500 temp table)
     context_builder.py      Bounded prompt & preview builder (no filenames/paths)
-    conversations.py        Persistent chats, messages, and source references
-    preview_store.py        In-memory single-use preview and confirmation records
+    conversations.py        Persistent chats, messages, saved retrieval scopes, source references
+    preview_store.py        In-memory single-use preview and confirmation records with scope snapshot
   providers/
     base.py                 InferenceProvider interface & error hierarchy
     mock.py                 Deterministic offline mock provider

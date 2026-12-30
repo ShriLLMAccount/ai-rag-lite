@@ -101,8 +101,10 @@ def seed(db):
                         chunk_size=128, chunk_overlap=16)
     # Simulate three legacy byte-identical copies without bypassing application checks in production.
     for _ in range(3):
-        doc = db.execute("""INSERT INTO documents
-            SELECT NULL,title,original_name,file_ext,byte_size,sha256,content,chunk_count,created_at
+        doc = db.execute("""INSERT INTO documents(
+                title,original_name,file_ext,byte_size,sha256,content,chunk_count,created_at,folder_id
+            )
+            SELECT title,original_name,file_ext,byte_size,sha256,content,chunk_count,created_at,folder_id
             FROM documents WHERE id=9""").lastrowid
         for row in db.execute("SELECT * FROM document_chunks WHERE document_id=9").fetchall():
             cid = db.execute("""INSERT INTO document_chunks(document_id,chunk_index,start_char,end_char,content)

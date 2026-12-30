@@ -6,6 +6,36 @@ The project follows semantic versioning conventions. Runtime version constant
 `APP_VERSION` in `app/config.py` is currently `0.1.0`. No Git tag or GitHub
 release has been created yet.
 
+## [Unreleased] — Batch 8: Hierarchical Document Management & Multi-Document Retrieval
+
+### Added
+
+- **Schema v2 & Virtual Folders**:
+  - New `folders` table with parent-child nesting, `ON DELETE RESTRICT` self-FK, sibling name uniqueness (`COLLATE NOCASE`), and depth/count limits.
+  - `documents.folder_id` (`ON DELETE SET NULL`) for moving documents without re-uploading, re-chunking, or rebuilding FTS5.
+  - `conversations.scope_mode` (`'all'` | `'selected'`) and `conversations.scope_document_ids` JSON snapshot for per-conversation scope persistence.
+  - Transactional v1 → v2 migration in `app/database.py` with rollback on failure and forward-version rejection.
+  - Legacy v1 portable backup validation and automatic v1 → v2 migration in `app/maintenance.py:restore()`.
+  - `app/storage.py:check_startup()` updated to accept schema `1..SCHEMA_VERSION` so existing v1 volumes migrate cleanly on startup.
+- **Virtual Folder Service & APIs** (`app/services/folders.py`, `app/routes.py`):
+  - `GET/POST /api/folders`, `PATCH/DELETE /api/folders/<id>`, `GET /api/folders/<id>/document-ids`.
+  - `POST /api/documents/move` (bulk), `PATCH /api/documents/<id>`, `GET /api/documents/all-ids`.
+  - `GET/PUT /api/conversations/<id>/scope`.
+  - Document library sidebar controls: breadcrumbs, folder tree with expand/collapse, create/subfolder/rename/move/delete (preserving docs), single & bulk move, upload into currently selected folder.
+- **Hierarchical Multi-Document Retrieval Selector**:
+  - Replaced single-document `<select>` with an expandable popover selector supporting folder/subfolder checkboxes, indeterminate states, recursive descendant selection, search filtering without losing hidden selections, `All documents`, `Select all`, `Clear all`, `Apply selection`, and `Cancel`.
+  - Empty selection disables search and generation explicitly without broadening to all documents.
+- **Multi-Document Backend Scoping**:
+  - `retrieve_chunks()` supports `document_ids` with deduplication, empty-list rejection, and temp-table strategy for >500 IDs.
+  - Preview and confirm validate chunk membership against the active/previewed scope snapshot and report selected vs. contributing document counts.
+- **Tests**: Added `tests/test_folders_and_scoping.py` covering schema v2, v1 migration, rollback, legacy backup restore, folders, cycles, depth limits, 12-of-20 isolation with conflicting facts, >500 temp-table scoping, external payload isolation, CSRF/auth, backup/restore, and hosting-aware wording.
+
+### Changed
+
+- Corrected hosting-aware UI wording in `login.html`, `index.html`, `settings.html`, `app.js`, and `routes.py` to distinguish server-side SQLite retrieval from external AI inference.
+- Updated `scripts/evaluate.py` to use named columns on `INSERT INTO documents`.
+- Updated `tests/test_deployment.py` and `tests/test_library.py` for schema v2 and the new scope selector.
+
 ## [0.1.0-rc.1] — Release Candidate Preparation (Unreleased)
 
 ### Added

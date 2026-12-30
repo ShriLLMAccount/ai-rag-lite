@@ -1,12 +1,10 @@
 # ai-rag-lite development checkpoint
 
-Updated 2026-12-22 · Batch 6 complete · Ready for commit and development pause
+Updated 2026-12-30 · Batch 8 + 8B implemented (uncommitted for independent review)
 
 ## Resume here
 
-Branch `main` has Batch 5 committed and pushed at `e1ffe735b2d4296bd4cf8d4e27c0f911993ec511`, plus a local commit `bb7d276` adding `deployment.env.example`. Batch 6 changes are in the working tree (uncommitted and unpushed). Two pre-existing untracked independent review files (`docs/CODEX_BATCH1B_REVIEW.md`, `docs/SONNET_ENGINEERING_REVIEW.md`) are preserved untouched.
-
-Start with `git status -sb` and `git diff --stat`. No Git tags, GitHub releases, remote workflow runs, Docker builds, cloud deployments, or live inference calls were performed in Batch 6.
+Baseline HEAD is `e154219` on branch `feature/folders-multi-document`. All Batch 8 changes are in the working tree (uncommitted and unpushed, since `main` is linked to the live Railway deployment). Pre-existing untracked review files (`docs/CODEX_BATCH1B_REVIEW.md`, `docs/SONNET_ENGINEERING_REVIEW.md`, `.kilo/`) are preserved untouched.
 
 ## Completed batches
 
@@ -14,25 +12,25 @@ Start with `git status -sb` and `git diff --stat`. No Git tags, GitHub releases,
 - [x] **Batches 2 & 3 (`178cdc6`)**: Document and conversation pagination/filtering, inspection preview, renaming, duplicate detection, optional excerpt purge, retrieval refinements.
 - [x] **Batch 4 (`5666943`)**: Provider registry, mocked `gemini` HTTPS provider, preview-and-confirm workflow, synthetic diagnostic, bounded follow-up context, citation label checks.
 - [x] **Batch 5 (`e1ffe73`)**: Native setup script, liveness/diagnostics scripts, live backup and verified offline restore with recovery snapshot and session invalidation, persistent DB guard, Settings storage warnings, Docker/Compose/Railway preparation.
-- [x] **Batch 6 (working tree)**: Packaging corrections (`deployment.env.example` verified in repo, singular/plural count formatting fixed in Settings, README/docs updated), GitHub Actions CI workflow (`.github/workflows/ci.yml`), manual Docker verification workflow (`.github/workflows/docker-verify.yml`), release docs (`CHANGELOG.md`, `docs/RELEASE_CHECKLIST.md`, `docs/KNOWN_LIMITATIONS.md`), and updated checkpoint.
+- [x] **Batch 6 (`e154219`)**: Automated CI, Docker verification workflows, release preparation, and UI corrections.
+- [x] **Batch 8 (working tree)**: Schema v2 & transactional v1→v2 migration, legacy v1 backup restore migration, virtual nested folders with cycle prevention and non-destructive deletion, bulk/single document move without re-indexing, hierarchical multi-document retrieval selector with indeterminate states & recursive descendant selection, persistent per-conversation scope snapshots, backend multi-document retrieval with >500 temp-table strategy, preview/confirm scope enforcement, hosting-aware UI wording corrections, and `tests/test_folders_and_scoping.py`.
 
-## Verified baseline and Batch 6 results
+## Batch 8 local verification
 
-- **Independent verification (pre-Batch 6 baseline `e1ffe73`)**:
-  - 73 automated tests passing.
-  - Real Chromium browser workflows passing, including Batch 5 desktop and mobile Settings storage panel and storage warning behavior.
-  - Backup/restore, previous database compatibility, session invalidation following restore, DB integrity, and graceful shutdown passing.
-  - Peak benchmark memory ~47 MB (and ~57 MB combined app + driver RSS reported in Batch 5 WSL2 run; both well under 512 MB budget).
-  - Repository evidence Recall@4 of 96.15% on 52 answerable questions (5 of 10 negative questions still returned excerpts).
-- **Batch 6 local verification**: Recorded directly in the Batch 6 completion report (see below for exact offline commands). Node.js and Docker are not installed on this local machine, so the Node harnesses and both GitHub Actions workflows could not be executed locally.
+- **pytest**: `87 passed, 2 skipped` (Python 3.14.4; 2 skips are JS harnesses requiring Node.js, which is not installed in this environment).
+- **Retrieval evaluation** (`scripts/evaluate.py`): Recall@1 `0.9135`, Recall@3 `0.9615`, Recall@4 `0.9615`, MRR@4 `0.9615`, mean `0.282 ms`, p95 `1.112 ms`.
+- **Standard benchmark** (`scripts/benchmark.py`, 20 × 50 KiB docs, 30 queries): Startup `93.1 ms`, ingestion `2.47 ms/doc`, retrieval avg `2.646 ms` (p95 `3.054 ms`), idle RSS `39.0 MiB`, current RSS `43.3 MiB`, peak RSS (`VmHWM`) **`54.4 MiB`** (fixed `ru_maxrss` parent-inheritance artifact).
+- **Scale check** (`scripts/scale_check.py`, Waitress, 1,000 synthetic docs): Startup `353.44 ms`, idle `40.1 MiB`, 1,000-doc retrieval avg `5.485 ms`, Waitress RSS `57.1 MiB` (`58,436 KiB`).
+- **Batch 8B hardening**: Added `messages.scope_hash` fail-closed follow-up scope privacy, updated `tests/workspace.js` for the new multi-document selector, added `tests/test_batch8b_hardening.py` (WAL migration, duplicate/auth/citation preservation, malformed/future schema rejection, follow-up privacy), and switched Linux peak RSS measurement to `/proc/self/status` `VmHWM`.
+- **Unverified locally**: Executing `tests/workspace.js` and `tests/settings.js` (Node.js unavailable), real Chromium browser automation, Docker image build, Railway deployment upgrade, and live Gemini API calls.
 
 ## Operational state
 
-- Schema v1 remains unchanged.
-- `APP_VERSION` in `app/config.py` remains `0.1.0` (candidate release documentation targets `v0.1.0-rc.1`).
+- Schema version is now `2` (backward-compatible migration from `1`).
+- `app/storage.py:check_startup()` accepts schema `1..2` when `AI_RAG_LITE_REQUIRE_DB=1` so existing v1 volumes migrate transactionally on startup.
+- `APP_VERSION` in `app/config.py` remains `0.1.0`.
 - External inference defaults off. Native startup defaults to `127.0.0.1:8080`.
-- Container startup sets `AI_RAG_LITE_REQUIRE_DB=1` and requires an initialized database and owner on `/data`.
-- Backups contain plaintext data and salted `scrypt` password hashes; keep them private.
+- See [Batch 8 report](BATCH8_REPORT.md) for detailed APIs, migration/rollback behavior, and safe Railway upgrade steps.
 
 ## Remaining unverified items and future work
 

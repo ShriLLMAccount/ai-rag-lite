@@ -40,7 +40,7 @@ def test_library_pages_and_inspection(client, headers, app_config, app):
     assert client.patch(chat, headers=headers, json={"title": "New & Old"}).status_code == 200
     assert client.get("/api/conversations?q=new").json["matches"] == 1
     html = client.get(f"/?dpage=6&cpage=3&conversation_id={cid}").text
-    assert "New &amp; Old" in html and f'value="{first.id}">Archived' in html
+    assert "New &amp; Old" in html and "scope-toggle-btn" in html and "All documents" in html
     assert f'data-doc-id="{first.id}"' in html and 'data-doc-id="101"' not in html
     hit = client.post("/api/search", headers=headers,
                       json={"question": "oldest", "conversation_id": cid, "document_id": first.id})

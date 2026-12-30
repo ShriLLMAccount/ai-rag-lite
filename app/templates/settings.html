@@ -77,7 +77,7 @@
     <p>Filesystem free {{ storage.free|filesizeformat if storage.free is not none else 'unknown' }} ·
     Budget {{ storage.budget|filesizeformat if storage.budget else 'unset' }} · Warning at {{ storage.threshold }}%</p>
     <dl class="info-grid">
-      <dt>Storage</dt><dd>Local SQLite · unencrypted</dd>
+      <dt>Storage</dt><dd>Server-side SQLite · unencrypted</dd>
       <dt>Chunk size / overlap</dt><dd>{{ chunk_size }} / {{ chunk_overlap }} characters</dd>
       <dt>Max upload size</dt><dd>{{ max_upload_kib }} KiB (.txt, .md, UTF-8)</dd>
       <dt>Max question length</dt><dd>{{ max_question_chars }} characters</dd>

@@ -14,7 +14,7 @@ def check_startup(cfg):
         raise RuntimeError("Expected database missing. Check the volume before initializing an owner.")
     with closing(sqlite3.connect(cfg.db_path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
         version = db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]
-        if version != SCHEMA_VERSION or not db.execute("SELECT 1 FROM users WHERE id=1").fetchone():
+        if version is None or not (1 <= version <= SCHEMA_VERSION) or not db.execute("SELECT 1 FROM users WHERE id=1").fetchone():
             raise RuntimeError("Expected an initialized volume with a compatible database and owner.")
 
 

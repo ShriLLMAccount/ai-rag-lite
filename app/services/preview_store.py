@@ -27,6 +27,8 @@ class PreviewRecord:
     created_at: float
     expires_at: float
     turns: tuple[tuple[int, str], ...] = ()
+    scope_mode: str = "all"
+    scope_document_ids: tuple[int, ...] | None = None
 
 
 class PreviewStore:
@@ -68,6 +70,8 @@ class PreviewStore:
         max_output_tokens: int,
         ttl_seconds: float | None = None,
         turns: tuple[tuple[int, str], ...] = (),
+        scope_mode: str = "all",
+        scope_document_ids: tuple[int, ...] | None = None,
     ) -> PreviewRecord:
         """Create and store a new opaque preview record."""
         now = time.time()
@@ -93,6 +97,8 @@ class PreviewStore:
             created_at=now,
             expires_at=expires_at,
             turns=turns,
+            scope_mode=scope_mode,
+            scope_document_ids=scope_document_ids,
         )
 
         with self._lock:

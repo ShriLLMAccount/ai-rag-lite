@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 
@@ -23,6 +24,23 @@ class ConversationSummary:
     title: str
     created_at: str
     updated_at: str
+    scope_mode: str = "all"
+    scope_document_ids: tuple[int, ...] | None = None
+
+
+def _parse_scope_ids(raw: str | None, scope_mode: str) -> tuple[int, ...] | None:
+    if scope_mode != "selected":
+        return None
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    clean = sorted({int(x) for x in parsed if isinstance(x, int) and not isinstance(x, bool) and x > 0})
+    return tuple(clean)
 
 
 @dataclass(frozen=True)
@@ -71,7 +89,7 @@ def list_conversations(
     bounded_offset = max(0, offset)
     rows = conn.execute(
         """
-        SELECT id, title, created_at, updated_at
+        SELECT id, title, created_at, updated_at, scope_mode, scope_document_ids
         FROM conversations
         WHERE user_id = ? AND (? = '' OR instr(casefold(title), ?))
         ORDER BY updated_at DESC, id DESC
@@ -85,6 +103,8 @@ def list_conversations(
             title=str(row["title"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            scope_mode=str(row["scope_mode"] or "all"),
+            scope_document_ids=_parse_scope_ids(row["scope_document_ids"], str(row["scope_mode"] or "all")),
         )
         for row in rows
     ]
@@ -93,7 +113,7 @@ def list_conversations(
 def get_conversation(conn: sqlite3.Connection, user_id: int, conversation_id: int) -> ConversationSummary | None:
     row = conn.execute(
         """
-        SELECT id, title, created_at, updated_at
+        SELECT id, title, created_at, updated_at, scope_mode, scope_document_ids
         FROM conversations
         WHERE id = ? AND user_id = ?
         """,
@@ -101,12 +121,81 @@ def get_conversation(conn: sqlite3.Connection, user_id: int, conversation_id: in
     ).fetchone()
     if not row:
         return None
+    mode = str(row["scope_mode"] or "all")
     return ConversationSummary(
         id=int(row["id"]),
         title=str(row["title"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
+        scope_mode=mode,
+        scope_document_ids=_parse_scope_ids(row["scope_document_ids"], mode),
     )
+
+
+def get_conversation_scope(conn: sqlite3.Connection, user_id: int, conversation_id: int) -> dict | None:
+    """Return persisted scope snapshot plus counts of active vs deleted documents."""
+    conv = get_conversation(conn, user_id, conversation_id)
+    if conv is None:
+        return None
+    total_documents = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
+    if conv.scope_mode != "selected":
+        return {
+            "scope_mode": "all",
+            "document_ids": None,
+            "active_document_ids": None,
+            "missing_count": 0,
+            "total_documents": total_documents,
+        }
+    saved = list(conv.scope_document_ids or ())
+    if not saved:
+        return {
+            "scope_mode": "selected",
+            "document_ids": [],
+            "active_document_ids": [],
+            "missing_count": 0,
+            "total_documents": total_documents,
+        }
+    existing: set[int] = set()
+    for i in range(0, len(saved), 500):
+        batch = saved[i : i + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows = conn.execute(
+            f"SELECT id FROM documents WHERE id IN ({placeholders})",
+            tuple(batch),
+        ).fetchall()
+        existing.update(int(r["id"]) for r in rows)
+    active = [did for did in saved if did in existing]
+    return {
+        "scope_mode": "selected",
+        "document_ids": saved,
+        "active_document_ids": active,
+        "missing_count": len(saved) - len(active),
+        "total_documents": total_documents,
+    }
+
+
+def set_conversation_scope(
+    conn: sqlite3.Connection,
+    user_id: int,
+    conversation_id: int,
+    scope_mode: str,
+    document_ids: list[int] | None = None,
+) -> dict | None:
+    """Persist a stable retrieval scope snapshot on a conversation."""
+    if scope_mode not in ("all", "selected"):
+        raise ValueError("scope_mode must be 'all' or 'selected'.")
+    if scope_mode == "all":
+        raw_ids = None
+    else:
+        clean = sorted({int(d) for d in (document_ids or [])})
+        raw_ids = json.dumps(clean)
+    cursor = conn.execute(
+        "UPDATE conversations SET scope_mode = ?, scope_document_ids = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        (scope_mode, raw_ids, utc_now_iso(), conversation_id, user_id),
+    )
+    if cursor.rowcount == 0:
+        return None
+    return get_conversation_scope(conn, user_id, conversation_id)
 
 
 def delete_conversation(conn: sqlite3.Connection, user_id: int, conversation_id: int) -> bool:
@@ -150,6 +239,7 @@ def add_message(
     model: str | None = None,
     sources: list[RetrievedChunk] | None = None,
     verify_sources: bool = False,
+    scope_hash: str | None = None,
 ) -> int:
     now = utc_now_iso()
     # Offline search owns the transaction for both messages.
@@ -190,10 +280,10 @@ def add_message(
 
         cursor = conn.execute(
             """
-            INSERT INTO messages(conversation_id, role, mode, content, provider, model, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages(conversation_id, role, mode, content, provider, model, created_at, scope_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (conversation_id, role, mode, content, provider, model, now),
+            (conversation_id, role, mode, content, provider, model, now, scope_hash),
         )
         message_id = int(cursor.lastrowid)
         if sources:

@@ -97,56 +97,136 @@ def retrieve_chunks(
     *,
     top_k: int = DEFAULT_TOP_K,
     document_id: int | None = None,
+    document_ids: list[int] | tuple[int, ...] | set[int] | None = None,
 ) -> list[RetrievedChunk]:
-    """Retrieve top-k matching document chunks ranked by BM25 with deterministic ties."""
+    """Retrieve top-k matching document chunks ranked by BM25 with deterministic ties.
+
+    Scope rules:
+    - If ``document_ids`` is provided (not None): restrict strictly to those IDs.
+      An empty collection returns ``[]`` immediately (never broadens to all docs).
+      For >500 IDs, a temporary table is used to respect SQLite parameter limits.
+    - Else if ``document_id`` is provided: restrict to that single document.
+    - Else: unrestricted across all documents.
+    """
     safe_query = build_safe_fts_query(query)
     if not safe_query:
         return []
 
     bounded_k = max(1, min(int(top_k), MAX_TOP_K))
+    use_temp_table = False
+    scoped_ids: list[int] | None = None
+
+    if document_ids is not None:
+        unique_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for raw_id in document_ids:
+            if isinstance(raw_id, bool):
+                continue
+            try:
+                int_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if int_id > 0 and int_id not in seen_ids:
+                seen_ids.add(int_id)
+                unique_ids.append(int_id)
+        if not unique_ids:
+            return []
+        scoped_ids = unique_ids
+    elif document_id is not None:
+        scoped_ids = [int(document_id)]
+
     # Sort IDs and scores only. Stream excerpts until k distinct hits, even
     # when many legacy copies occupy the first ranks.
-    scope = "AND dc.document_id = ?" if document_id is not None else ""
-    args = (safe_query, document_id) if scope else (safe_query,)
-    rows = conn.execute(
-        f"""
-        SELECT dc.id AS chunk_id, bm25(chunks_fts) AS rank_score
-        FROM chunks_fts JOIN document_chunks dc ON dc.id = chunks_fts.rowid
-        WHERE chunks_fts MATCH ? {scope}
-        ORDER BY rank_score, dc.document_id, dc.chunk_index
-        """, args,
-    )
-    results: list[RetrievedChunk] = []
-    seen = set()
-    representatives = {}
-    for match in rows:
-        row = conn.execute(
-            """SELECT dc.id AS chunk_id, dc.document_id, d.title AS document_title, d.sha256,
-                      dc.chunk_index, dc.content
-               FROM document_chunks dc JOIN documents d ON d.id=dc.document_id
-               WHERE dc.id=?""", (match["chunk_id"],),
-        ).fetchone()
-        if row is None or row["content"] in seen:
-            continue
-        # Older databases may contain the same file with different chunk boundaries.
-        if representatives.setdefault(row["sha256"], row["document_id"]) != row["document_id"]:
-            continue
-        seen.add(row["content"])
-        idx = len(results) + 1
-        results.append(
-            RetrievedChunk(
-                source_label=f"S{idx}",
-                document_id=int(row["document_id"]),
-                document_title=str(row["document_title"]),
-                chunk_id=int(row["chunk_id"]),
-                chunk_index=int(row["chunk_index"]),
-                excerpt=str(row["content"]),
-                rank_score=float(match["rank_score"]),
+    try:
+        if scoped_ids is not None:
+            if len(scoped_ids) > 500:
+                use_temp_table = True
+                conn.execute("DROP TABLE IF EXISTS temp._scope_doc_ids")
+                conn.execute("CREATE TEMP TABLE _scope_doc_ids (id INTEGER PRIMARY KEY)")
+                conn.executemany(
+                    "INSERT INTO temp._scope_doc_ids(id) VALUES (?)",
+                    [(did,) for did in scoped_ids],
+                )
+                rows = conn.execute(
+                    """
+                    SELECT dc.id AS chunk_id, bm25(chunks_fts) AS rank_score
+                    FROM chunks_fts
+                    JOIN document_chunks dc ON dc.id = chunks_fts.rowid
+                    JOIN temp._scope_doc_ids s ON s.id = dc.document_id
+                    WHERE chunks_fts MATCH ?
+                    ORDER BY rank_score, dc.document_id, dc.chunk_index
+                    """,
+                    (safe_query,),
+                )
+            elif len(scoped_ids) == 1:
+                rows = conn.execute(
+                    """
+                    SELECT dc.id AS chunk_id, bm25(chunks_fts) AS rank_score
+                    FROM chunks_fts JOIN document_chunks dc ON dc.id = chunks_fts.rowid
+                    WHERE chunks_fts MATCH ? AND dc.document_id = ?
+                    ORDER BY rank_score, dc.document_id, dc.chunk_index
+                    """,
+                    (safe_query, scoped_ids[0]),
+                )
+            else:
+                placeholders = ",".join("?" for _ in scoped_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT dc.id AS chunk_id, bm25(chunks_fts) AS rank_score
+                    FROM chunks_fts JOIN document_chunks dc ON dc.id = chunks_fts.rowid
+                    WHERE chunks_fts MATCH ? AND dc.document_id IN ({placeholders})
+                    ORDER BY rank_score, dc.document_id, dc.chunk_index
+                    """,
+                    (safe_query, *scoped_ids),
+                )
+        else:
+            rows = conn.execute(
+                """
+                SELECT dc.id AS chunk_id, bm25(chunks_fts) AS rank_score
+                FROM chunks_fts JOIN document_chunks dc ON dc.id = chunks_fts.rowid
+                WHERE chunks_fts MATCH ?
+                ORDER BY rank_score, dc.document_id, dc.chunk_index
+                """,
+                (safe_query,),
             )
-        )
-        if idx == bounded_k:
-            break
-    return results
+
+        results: list[RetrievedChunk] = []
+        seen = set()
+        representatives = {}
+        for match in rows:
+            row = conn.execute(
+                """SELECT dc.id AS chunk_id, dc.document_id, d.title AS document_title, d.sha256,
+                          dc.chunk_index, dc.content
+                   FROM document_chunks dc JOIN documents d ON d.id=dc.document_id
+                   WHERE dc.id=?""", (match["chunk_id"],),
+            ).fetchone()
+            if row is None or row["content"] in seen:
+                continue
+            # Older databases may contain the same file with different chunk boundaries.
+            if representatives.setdefault(row["sha256"], row["document_id"]) != row["document_id"]:
+                continue
+            seen.add(row["content"])
+            idx = len(results) + 1
+            results.append(
+                RetrievedChunk(
+                    source_label=f"S{idx}",
+                    document_id=int(row["document_id"]),
+                    document_title=str(row["document_title"]),
+                    chunk_id=int(row["chunk_id"]),
+                    chunk_index=int(row["chunk_index"]),
+                    excerpt=str(row["content"]),
+                    rank_score=float(match["rank_score"]),
+                )
+            )
+            if idx == bounded_k:
+                break
+        return results
+    finally:
+        if use_temp_table:
+            try:
+                conn.execute("DROP TABLE IF EXISTS temp._scope_doc_ids")
+            except sqlite3.Error:
+                pass
 
 
 def revalidate_chunks(
@@ -221,5 +301,8 @@ class FTS5RetrievalBackend:
         *,
         top_k: int = DEFAULT_TOP_K,
         document_id: int | None = None,
+        document_ids: list[int] | tuple[int, ...] | set[int] | None = None,
     ) -> list[RetrievedChunk]:
-        return retrieve_chunks(conn, query, top_k=top_k, document_id=document_id)
+        return retrieve_chunks(
+            conn, query, top_k=top_k, document_id=document_id, document_ids=document_ids
+        )

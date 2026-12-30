@@ -31,7 +31,7 @@ def test_live_snapshot_and_recovery(client, app_config, tmp_path):
     with closing(sqlite3.connect(dest)) as snapshot:
         assert snapshot.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0
         assert snapshot.execute("SELECT value FROM preferences WHERE key='theme'").fetchone()[0] == "dark"
-        assert snapshot.execute("SELECT schema_version FROM snapshot_info").fetchone()[0] == 1
+        assert snapshot.execute("SELECT schema_version FROM snapshot_info").fetchone()[0] == 2
     if os.name == "posix":
         assert dest.stat().st_mode & 0o077 == 0
     with pytest.raises(FileExistsError):
@@ -65,7 +65,7 @@ def test_reject_invalid_and_recover_after_publish(tmp_path, monkeypatch):
         maintenance.restore(corrupt, target, replace=True)
     incompatible = maintenance.backup(other, tmp_path/"future.db")
     with closing(sqlite3.connect(incompatible)) as db:
-        db.execute("UPDATE schema_migrations SET version=99")
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (99, '2026-01-01T00:00:00+00:00')")
         db.commit()
     with pytest.raises(ValueError, match="schema"):
         maintenance.restore(incompatible, target, replace=True)

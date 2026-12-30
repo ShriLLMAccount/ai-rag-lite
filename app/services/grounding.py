@@ -1,4 +1,5 @@
 """Local scope-preserving follow-ups and advisory lexical coverage."""
+import hashlib
 import re
 import unicodedata
 
@@ -10,10 +11,21 @@ _SENSITIVE = re.compile(
 )
 
 
+def scope_fingerprint(scope_mode, document_ids=None):
+    """Canonical compact fingerprint for comparing retrieval scopes without duplicating ID lists."""
+    if scope_mode == "all":
+        return "all"
+    if scope_mode != "selected":
+        return None
+    clean = sorted({int(i) for i in (document_ids or ()) if isinstance(i, int) and not isinstance(i, bool) and i > 0})
+    digest = hashlib.sha256(",".join(str(i) for i in clean).encode("ascii")).hexdigest()
+    return f"sel:{digest}"
+
+
 def recent_questions(conn, conversation_id):
-    """Return at most two user turns. Ignore answers, system data and metadata."""
-    return [(r["id"], r["content"]) for r in conn.execute(
-        """SELECT id, content FROM messages WHERE conversation_id=? AND role='user'
+    """Return at most two user turns as (id, content, scope_hash). Ignore answers and metadata."""
+    return [(r["id"], r["content"], r["scope_hash"]) for r in conn.execute(
+        """SELECT id, content, scope_hash FROM messages WHERE conversation_id=? AND role='user'
            AND mode='question' ORDER BY id DESC LIMIT 2""", (conversation_id,)
     )]
 

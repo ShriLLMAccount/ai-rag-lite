@@ -112,11 +112,16 @@ def test_follow_up_binding_scope_and_exact_transmission(external):
         ingest_document(db, filename="other.md", raw_bytes=b"Orchid owner unrelated.")
         post("settings", external_inference_enabled=True)
         first = "Project Orchid deadline?"
-        cid = post("search", question=first).json["conversation"]["id"]
+        cid_all = post("search", question=first).json["conversation"]["id"]
         q = "Who is responsible for it?"
+        # Batch 8B: follow-up across unrestricted -> restricted scope must fail closed (409).
+        assert post("search", conversation_id=cid_all, question=q, document_id=doc.id, follow_up=True).status_code == 409
+        # Identical restricted scope allows follow-up.
+        cid = post("search", question=first, document_id=doc.id).json["conversation"]["id"]
         search = post("search", conversation_id=cid, question=q, document_id=doc.id, follow_up=True).json
         assert [s["document_id"] for s in search["sources"]] == [doc.id]
-        params = dict(conversation_id=cid, question=q, chunk_ids=[search["sources"][0]["chunk_id"]])
+        params = dict(conversation_id=cid, question=q, chunk_ids=[search["sources"][0]["chunk_id"]],
+                      scope_mode="selected", document_ids=[doc.id])
         assert not post("inference/preview", **params).json["preview"]["previous"]
         params["previous_id"] = search["previous_id"]
         def preview():

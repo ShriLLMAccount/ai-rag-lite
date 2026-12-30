@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.config import APP_VERSION
-from app.database import SCHEMA_VERSION, _SCHEMA_V1_STATEMENTS
+from app.database import SCHEMA_VERSION, apply_reference_schema, migrate_v1_to_v2
 
 
 @contextmanager
@@ -30,17 +30,17 @@ def stamp():
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
 
-def validate(db, *, portable=False):
+def validate(db, *, portable=False, allow_legacy_v1=False):
     db.execute("PRAGMA trusted_schema=OFF")
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise ValueError("SQLite integrity check failed.")
     if db.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("Foreign key check failed.")
-    if db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] != SCHEMA_VERSION:
+    version = db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]
+    if version != SCHEMA_VERSION and not (allow_legacy_v1 and version == 1):
         raise ValueError("Unsupported schema version.")
     with closing(sqlite3.connect(":memory:")) as reference:
-        for statement in _SCHEMA_V1_STATEMENTS:
-            reference.execute(statement)
+        apply_reference_schema(reference, version=version)
         sql = "SELECT name,sql FROM sqlite_master WHERE type IN ('table','trigger','view')"
         def structure(conn):
             return {name: " ".join(ddl.split()) for name, ddl in conn.execute(sql)}
@@ -50,11 +50,12 @@ def validate(db, *, portable=False):
             raise ValueError("Database structure does not match this application.")
     if portable:
         info = db.execute("SELECT schema_version,app_version,created FROM snapshot_info").fetchall()
-        if len(info) != 1 or info[0][0] != SCHEMA_VERSION or not all(info[0]):
+        if len(info) != 1 or info[0][0] != version or not all(info[0]):
             raise ValueError("Invalid snapshot metadata.")
     # rank=1 compares the FTS index against its external content table.
     db.execute("INSERT INTO chunks_fts(chunks_fts,rank) VALUES('integrity-check',1)")
     db.commit()
+    return version
 
 
 @contextmanager
@@ -90,7 +91,7 @@ def backup(source: Path, destination: Path):
 
 def verify_file(path):
     with closing(sqlite3.connect(path)) as db:
-        validate(db)
+        return validate(db)
 
 
 def restore(source: Path, target: Path, *, replace=False):
@@ -102,7 +103,19 @@ def restore(source: Path, target: Path, *, replace=False):
             raise ValueError("Existing database protected. Confirm with --replace.")
         with stage(source, target.parent) as path:
             with closing(sqlite3.connect(path)) as db:
-                validate(db, portable=True)
+                db.execute("PRAGMA foreign_keys = ON")
+                version = validate(db, portable=True, allow_legacy_v1=True)
+                if version < SCHEMA_VERSION:
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        migrate_v1_to_v2(db)
+                        db.execute("COMMIT")
+                    except Exception:
+                        try:
+                            db.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                        raise
                 db.execute("DROP TABLE snapshot_info")
                 db.execute("DELETE FROM sessions")
                 db.commit()

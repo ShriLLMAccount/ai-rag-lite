@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class DatabaseError(Exception):
@@ -192,6 +192,80 @@ _SCHEMA_V1_STATEMENTS = (
     """,
 )
 
+_SCHEMA_V2_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS folders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        parent_id INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (parent_id) REFERENCES folders(id) ON DELETE RESTRICT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_folders_parent_id ON folders(parent_id, name)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_folders_parent_name ON folders(COALESCE(parent_id, 0), name COLLATE NOCASE)",
+    "ALTER TABLE documents ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL",
+    "CREATE INDEX IF NOT EXISTS idx_documents_folder_id ON documents(folder_id)",
+    "ALTER TABLE conversations ADD COLUMN scope_mode TEXT NOT NULL DEFAULT 'all' CHECK (scope_mode IN ('all', 'selected'))",
+    "ALTER TABLE conversations ADD COLUMN scope_document_ids TEXT",
+    "ALTER TABLE messages ADD COLUMN scope_hash TEXT",
+)
+
+
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(str(row[1]) == column for row in rows)
+
+
+def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Apply backward-compatible schema v2 changes inside an active transaction."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            parent_id INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (parent_id) REFERENCES folders(id) ON DELETE RESTRICT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_folders_parent_id ON folders(parent_id, name)")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_folders_parent_name "
+        "ON folders(COALESCE(parent_id, 0), name COLLATE NOCASE)"
+    )
+    if not _column_exists(conn, "documents", "folder_id"):
+        conn.execute(
+            "ALTER TABLE documents ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL"
+        )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_folder_id ON documents(folder_id)")
+    if not _column_exists(conn, "conversations", "scope_mode"):
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN scope_mode TEXT NOT NULL DEFAULT 'all' "
+            "CHECK (scope_mode IN ('all', 'selected'))"
+        )
+    if not _column_exists(conn, "conversations", "scope_document_ids"):
+        conn.execute("ALTER TABLE conversations ADD COLUMN scope_document_ids TEXT")
+    if not _column_exists(conn, "messages", "scope_hash"):
+        conn.execute("ALTER TABLE messages ADD COLUMN scope_hash TEXT")
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+        (2, utc_now_iso()),
+    )
+
+
+def apply_reference_schema(conn: sqlite3.Connection, version: int = SCHEMA_VERSION) -> None:
+    """Build a reference in-memory schema matching the given version."""
+    for statement in _SCHEMA_V1_STATEMENTS:
+        conn.execute(statement)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(sha256)")
+    if version >= 2:
+        migrate_v1_to_v2(conn)
+
+
 DEFAULT_PREFERENCES = {
     "provider": "mock",
     "external_inference_enabled": "0",
@@ -224,6 +298,11 @@ def init_db(
         row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
         current_version = int(row["v"]) if row and row["v"] is not None else 0
 
+        if current_version > SCHEMA_VERSION:
+            raise DatabaseError(
+                f"Database schema version {current_version} is newer than supported version {SCHEMA_VERSION}."
+            )
+
         if current_version < 1:
             for statement in _SCHEMA_V1_STATEMENTS:
                 conn.execute(statement)
@@ -231,9 +310,15 @@ def init_db(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (1, utc_now_iso()),
             )
+            current_version = 1
 
         now = utc_now_iso()
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(sha256)")
+
+        if current_version < 2:
+            migrate_v1_to_v2(conn)
+            current_version = 2
+
         seed_prefs = dict(DEFAULT_PREFERENCES)
         if config is not None and hasattr(config, "get_initial_preferences"):
             seed_prefs.update(config.get_initial_preferences())

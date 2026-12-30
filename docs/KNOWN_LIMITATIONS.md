@@ -40,14 +40,12 @@ production-ready.
 
 | Area | Status |
 | --- | --- |
-| Automated pytest suite (73+ tests) | Verified |
-| Chromium desktop & mobile workflows (incl. Batch 5 storage panel) | Verified independently |
+| Automated pytest suite (82 passed, 2 skipped without Node.js) | Verified locally (Python 3.14.4) |
+| Schema v1 → v2 migration, rollback & legacy v1 backup restore | Verified locally |
+| Virtual folders, bulk move & 12-of-20 multi-document isolation | Verified locally |
+| Chromium desktop & mobile workflows for Batch 8 selector/folders | **Unverified** (browser/Node unavailable locally) |
+| Node.js JS behavioral harnesses (`tests/workspace.js`, `tests/settings.js`) | **Unverified** (Node.js unavailable locally; `tests/workspace.js` needs selector update) |
 | Backup, offline restore, session invalidation, DB integrity | Verified |
-| Previous DB compatibility & graceful SIGTERM shutdown | Verified |
-| Synthetic benchmark (~47–57 MB peak RSS) & Recall@4 (96.15%) | Verified |
-| GitHub Actions CI & Docker workflow execution | Created; not yet executed remotely |
-| Docker image build, UID 10001 volume & container runtime | **Unverified** (Docker unavailable locally) |
-| Railway deployment, volume permissions, HTTPS & sleeping | **Unverified** |
-| Real Google Gemini API inference | **Unverified** |
+| Synthetic benchmark (~43 MiB current RSS; 57 MiB Waitress RSS at 1,000 docs) & Recall@4 (96.15%) | Verified locally |
 | Physical older/legacy laptop hardware | **Unverified** |
 | Non-Linux native production hosting / fresh network install | **Unverified** |

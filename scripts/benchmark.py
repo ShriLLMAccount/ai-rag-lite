@@ -32,7 +32,15 @@ def _current_rss_bytes() -> int | None:
 
 
 def _peak_rss_bytes() -> int | None:
-    """Return peak RSS using POSIX resource.getrusage (bytes)."""
+    """Return peak RSS (bytes). Prefer /proc/self/status VmHWM on Linux to avoid inherited ru_maxrss."""
+    status = Path("/proc/self/status")
+    if status.is_file():
+        try:
+            for line in status.read_text(encoding="ascii").splitlines():
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
     try:
         ru_maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         # Linux reports KiB; macOS reports bytes.
@@ -129,7 +137,7 @@ def run_benchmark() -> dict:
     return {
         "os": platform.platform(),
         "python": platform.python_version(),
-        "measurement_method": "POSIX /proc/self/statm (current RSS) and resource.getrusage(RUSAGE_SELF).ru_maxrss (peak RSS); single-process app + benchmark driver, excluding browser.",
+        "measurement_method": "POSIX /proc/self/statm (current RSS) and /proc/self/status VmHWM (peak RSS; falls back to ru_maxrss); single-process app + benchmark driver, excluding browser.",
         "document_count": 20,
         "approx_doc_bytes": 50 * 1024,
         "question_count": 30,

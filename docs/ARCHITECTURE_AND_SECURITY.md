@@ -1,20 +1,31 @@
 # Architecture & Security Model
 
-## Database Schema (Version 1)
+## Database Schema (Version 2)
 
 | Table | Purpose |
 | --- | --- |
-| `schema_migrations` | Tracks applied schema version (`1`). |
+| `schema_migrations` | Tracks applied schema versions (`1`, `2`). |
 | `users` | Single owner account (`CHECK (id = 1)`), salted `scrypt` password hash. |
 | `sessions` | Server-side sessions storing `sha256(token)`, CSRF token, and expiry. |
 | `login_attempts` | Bounded throttling log per remote address. |
-| `conversations` | User-scoped chat threads. |
+| `folders` | Virtual nested folders (`parent_id` self-FK `ON DELETE RESTRICT`, unique sibling name index). |
+| `conversations` | User-scoped chat threads with optional persisted retrieval scope (`scope_mode`, `scope_document_ids`). |
 | `messages` | Ordered messages (`user`/`assistant`; `question`, `offline_search`, `ai_answer`, `error`). |
-| `documents` | Uploaded `.txt`/`.md` metadata, SHA-256, and original UTF-8 text. |
+| `documents` | Uploaded `.txt`/`.md` metadata, SHA-256, optional `folder_id` (`ON DELETE SET NULL`), and original UTF-8 text. |
 | `document_chunks` | Deterministic ordered chunks linked by `ON DELETE CASCADE`. |
 | `chunks_fts` | External-content SQLite FTS5 virtual table (`unicode61 remove_diacritics 2`). |
 | `message_sources` | Historical source excerpts/labels cited by assistant messages. |
 | `preferences` | Non-sensitive app settings only (never stores API keys). |
+
+### Schema v1 → v2 Migration & Scope Isolation
+
+- `init_db()` migrates schema v1 installations transactionally (`BEGIN IMMEDIATE` / `ROLLBACK`) to v2, adding `folders`, `documents.folder_id` (default `NULL`), `conversations.scope_mode` (default `'all'`), and `conversations.scope_document_ids` (default `NULL`).
+- Existing documents, IDs, SHA-256 hashes, chunks, FTS5 entries, conversations, and historical citations are preserved unchanged.
+- Forward schema versions newer than `SCHEMA_VERSION` are rejected rather than overwritten.
+- `app/storage.py:check_startup()` accepts schema `1..SCHEMA_VERSION` when `AI_RAG_LITE_REQUIRE_DB=1` so an existing v1 Railway volume can migrate safely on startup.
+- Multi-document retrieval restricts scope **before** BM25 ranking and `top_k` limiting. Selections exceeding 500 IDs use a temporary table (`temp._scope_doc_ids`) joined to `document_chunks` to stay within SQLite parameter limits.
+- An empty restricted selection (`scope_mode='selected'`, `document_ids=[]`) never broadens to all documents. Deleted documents inside a restricted scope do not broaden the conversation to `'all'`.
+- Inference preview validates every chunk's `document_id` against the active scope and stores the scope snapshot inside the in-memory `PreviewRecord`. Confirmation rejects chunks outside that snapshot.
 
 ## Storage Security Model & Limitations
 

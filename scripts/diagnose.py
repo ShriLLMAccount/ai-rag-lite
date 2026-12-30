@@ -20,8 +20,8 @@ def main():
     for status in build_default_registry(cfg).statuses():
         print(status.name, "configured" if status.configured else "unconfigured", "(connectivity untested)")
     with stage(cfg.db_path, tempfile.gettempdir()) as path:
-        verify_file(path)
-    print("Schema", SCHEMA_VERSION, "integrity, foreign keys and FTS index verified")
+        version = verify_file(path)
+    print(f"Schema {version} (app expects {SCHEMA_VERSION}) integrity, foreign keys and FTS index verified")
 
 
 if __name__ == "__main__":

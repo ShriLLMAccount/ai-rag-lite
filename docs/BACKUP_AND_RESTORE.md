@@ -15,13 +15,15 @@ The application may be running. The SQLite online backup API includes committed 
 
 ## Restore on this or another computer
 
-1. Install the application with the same compatible schema. Stop Waitress and all other writers. Check the target AI_RAG_LITE_DATA_DIR before continuing. On a fresh machine skip owner initialization.
+1. Install the application with a compatible schema (`v2`, which also accepts legacy `v1` backups). Stop Waitress and all other writers. Check the target AI_RAG_LITE_DATA_DIR before continuing. On a fresh machine skip owner initialization.
 2. Use only a trusted backup. Set SNAPSHOT to the transferred file. For a fresh destination run the first command below. Only use the second command when deliberately replacing existing data.
 
 ```sh
 .venv/bin/python scripts/restore.py "$SNAPSHOT"
 .venv/bin/python scripts/restore.py "$SNAPSHOT" --replace
 ```
+
+Legacy schema `v1` portable backups are automatically validated against the v1 schema reference, migrated transactionally to schema `v2` inside the staged copy, and re-validated before replacing the target database. Virtual folders and saved conversation retrieval scopes (`scope_mode`, `scope_document_ids`) are preserved in v2 backups and restores.
 
 3. Run `.venv/bin/python scripts/diagnose.py`, restart and log in with the backed-up owner. Check searches, history, storage and provider preferences. An external opt-in saved in preferences survives restoration. Leave provider credentials unset until reviewed. See [installation](INSTALLATION.md) for password recovery.
 
