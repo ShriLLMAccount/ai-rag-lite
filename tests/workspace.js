@@ -6,6 +6,8 @@ const assert = require("node:assert/strict");
 class Element {
   constructor(tag = "div") {
     this.tagName = tag.toUpperCase();
+    this.value = "";
+    this.checked = false;
     this.dataset = {};
     this.events = {};
     this.children = [];
@@ -23,6 +25,10 @@ class Element {
         else this.classes.delete(name);
       },
     };
+  }
+  get className() { return Array.from(this.classes).join(" "); }
+  set className(val) {
+    this.classes = new Set(String(val || "").split(/\s+/).filter(Boolean));
   }
   addEventListener(name, handler) { this.events[name] = handler; }
   setAttribute(key, value) { this[key] = value; }
@@ -296,6 +302,7 @@ async function run() {
   pending.resolve({ ok: true, json: () => new Promise(resolve => { finish = resolve; }) });
   await new Promise(resolve => setImmediate(resolve));
   const applyPromise = applyDocs([3]);
+  await new Promise(resolve => setImmediate(resolve));
   reply(next("/api/conversations/7/scope"), { scope_mode: "selected", document_ids: [3] });
   await applyPromise;
   assert.ok(pending.options.signal.aborted);
@@ -324,6 +331,7 @@ async function run() {
   assert.ok(prevented && dialog.open);
 
   const changeDuringInf = applyDocs("all");
+  await new Promise(resolve => setImmediate(resolve));
   reply(next("/api/conversations/7/scope"), { scope_mode: "all", document_ids: null });
   await changeDuringInf;
   assert.ok(!dialog.open && !confirmBtn.dataset.previewId);

@@ -109,7 +109,17 @@
    - Confirm `/health` returns `{"status": "ok"}`.
    - Log in and verify existing documents, conversations, and historical citations are intact (all documents appear unfiled at root; existing conversations default to `All documents`).
    - Run `python scripts/diagnose.py` inside the container to verify schema version `2`, foreign keys, and FTS5 integrity.
-5. **Rollback**: Stop the app and restore the pre-upgrade v1 backup (only compatible with the previous v1 release image) if rolling back the application image to `e154219`.
+5. **Rollback / Application-Version Downgrade**:
+   - **Automatic transactional migration rollback**: If `init_db()` fails mid-migration, SQLite rolls back the `BEGIN IMMEDIATE` transaction so the database stays untouched at `v1`.
+   - **Downgrading from `v2` back to `v1` (`e154219`)**: The previous `v1` `scripts/restore.py` refuses in-place replacement of a `v2` database with `"Unsupported schema version."` Preserve the original `v2` database/volume untouched (never delete it or edit `schema_migrations` manually). Instead, restore the verified pre-upgrade `v1` backup into a **fresh protected data directory** and point the `v1` application at that directory.
+
+### Batch 8C Independent Review Remediation
+
+- **`tests/workspace.js` CI fix**: Initialized `Element.value = ""` and `Element.checked = false`, added synchronized `className` getter/setter, and awaited an event-loop turn (`setImmediate`) after `applyDocs([3])` and `applyDocs("all")` so `PUT /api/conversations/7/scope` is deterministically queued before `next()`.
+- **Cross-tab stale inference scope fix (`app/routes.py`, `app/static/js/app.js`)**: `POST /api/inference/preview` now rejects explicit scope IDs that differ from the conversation's persisted scope (`409`), and `POST /api/inference/confirm` revalidates the conversation's persisted scope fingerprint immediately before `provider.generate()` (`409`, zero provider calls). Client-side `scopeApplyBtn` tracks a sequence counter and reverts UI state with an error banner if `PUT /api/conversations/<id>/scope` fails.
+- **Follow-up eligibility after reload**: `index()` now emits `data-current-scope-hash` alongside `data-last-q-scope-hash`, and `app.js` initializes `scopeChangedSinceLastQuestion` by comparing them so mismatched scopes keep `#follow-up` disabled after page refresh.
+- **Deleted document selection state**: `index.html` now populates `data-scope-ids` with `active_document_ids` (not deleted IDs), displays missing counts clearly (e.g., `1 of 19 documents (1 missing)` or `0 documents selected (1 missing)`), disables Search/Generate when zero active selected docs remain, and preserves restricted mode without broadening.
+- **Regression tests**: Added `test_cross_tab_stale_inference_scope_rejected_before_dispatch` and `test_followup_reload_hashes_and_deleted_document_state` in `tests/test_batch8b_hardening.py`.
 
 ---
 

@@ -107,14 +107,21 @@
         <button class="icon-btn" id="latest">Latest ↓</button>
         <div class="scope-picker" id="scope-picker"
              data-scope-mode="{{ active_scope.scope_mode }}"
-             data-scope-ids="{{ active_scope.document_ids | tojson if active_scope.document_ids is not none else 'null' }}"
+             data-scope-ids="{{ active_scope.active_document_ids | tojson if active_scope.active_document_ids is not none else 'null' }}"
              data-total-docs="{{ active_scope.total_documents }}"
              data-missing-count="{{ active_scope.missing_count }}"
-             data-last-q-scope-hash="{{ last_question_scope_hash if last_question_scope_hash else '' }}">
-          <button type="button" id="scope-toggle-btn" class="compact-select scope-toggle-btn"
+             data-last-q-scope-hash="{{ last_question_scope_hash if last_question_scope_hash else '' }}"
+             data-current-scope-hash="{{ current_scope_hash if current_scope_hash else '' }}">
+          <button type="button" id="scope-toggle-btn" class="compact-select scope-toggle-btn{% if active_scope.scope_mode == 'selected' and active_scope.active_document_ids|length == 0 %} is-empty{% endif %}"
                   aria-expanded="false" aria-haspopup="dialog" aria-controls="scope-popover">
             {% if active_scope.scope_mode == 'selected' %}
-              {{ active_scope.active_document_ids|length }} of {{ active_scope.total_documents }} documents
+              {% if active_scope.active_document_ids|length == 0 %}
+                0 documents selected{% if active_scope.missing_count > 0 %} ({{ active_scope.missing_count }} missing){% endif %}
+              {% elif active_scope.missing_count > 0 %}
+                {{ active_scope.active_document_ids|length }} of {{ active_scope.total_documents }} documents ({{ active_scope.missing_count }} missing)
+              {% else %}
+                {{ active_scope.active_document_ids|length }} of {{ active_scope.total_documents }} documents
+              {% endif %}
             {% else %}
               All documents
             {% endif %}

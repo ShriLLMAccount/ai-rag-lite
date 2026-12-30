@@ -345,6 +345,10 @@ def index():
             "missing_count": 0,
             "total_documents": docs["total"],
         }
+    current_scope_hash = scope_fingerprint(
+        active_scope["scope_mode"],
+        active_scope["active_document_ids"] if active_scope["scope_mode"] == "selected" else None,
+    )
 
     folder_tree = list_folder_tree(conn)
 
@@ -365,6 +369,7 @@ def index():
         active_conv=active_conv,
         active_scope=active_scope,
         last_question_scope_hash=last_question_scope_hash,
+        current_scope_hash=current_scope_hash,
         folder_tree=folder_tree,
         messages=messages,
         total_messages=total_messages,
@@ -1037,27 +1042,46 @@ def api_inference_preview():
                                     for value in (cfg.secret_key, cfg.gemini_api_key)):
         return jsonify(error="A server secret was detected. Remove it before previewing."), 400
 
-    # Enforce scope membership on previewed chunks.
+    # Enforce scope membership on previewed chunks AND consistency with saved conversation scope.
     total_document_count = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
+    saved_scope = get_conversation_scope(conn, session.user_id, conv_id)
+    saved_scope_mode = saved_scope["scope_mode"] if saved_scope else "all"
+    saved_active_ids = (
+        tuple(saved_scope["active_document_ids"])
+        if saved_scope and saved_scope_mode == "selected"
+        else None
+    )
+    saved_scope_hash = scope_fingerprint(saved_scope_mode, saved_active_ids)
+
     preview_scope_mode = "all"
     preview_scope_ids: tuple[int, ...] | None = None
+    explicit_preview_scope = False
     if "scope_mode" in data:
         if data["scope_mode"] not in ("all", "selected"):
             return jsonify({"error": "scope_mode must be 'all' or 'selected'."}), 400
         preview_scope_mode = data["scope_mode"]
+        explicit_preview_scope = True
     if "document_ids" in data and data["document_ids"] is not None:
         parsed_ids, ids_err = _parse_doc_id_list(data["document_ids"])
         if ids_err or parsed_ids is None:
             return jsonify({"error": ids_err or "Invalid document_ids."}), 400
         preview_scope_mode = "selected"
         preview_scope_ids = tuple(sorted(parsed_ids))
+        explicit_preview_scope = True
     elif preview_scope_mode == "selected":
         preview_scope_ids = ()
-    else:
-        saved_scope = get_conversation_scope(conn, session.user_id, conv_id)
-        if saved_scope and saved_scope["scope_mode"] == "selected":
-            preview_scope_mode = "selected"
-            preview_scope_ids = tuple(saved_scope["active_document_ids"])
+    elif not explicit_preview_scope:
+        preview_scope_mode = saved_scope_mode
+        preview_scope_ids = saved_active_ids
+
+    preview_scope_hash = scope_fingerprint(preview_scope_mode, preview_scope_ids)
+    if explicit_preview_scope and preview_scope_hash != saved_scope_hash:
+        return jsonify({
+            "error": (
+                "Conversation retrieval scope changed in another tab or request. "
+                "Run a fresh search and preview before generating an answer."
+            )
+        }), 409
 
     if preview_scope_mode == "selected":
         allowed_doc_set = set(preview_scope_ids or ())
@@ -1070,7 +1094,6 @@ def api_inference_preview():
 
     # Verify follow-up previous question matches the current preview scope (fail closed).
     if turns:
-        preview_scope_hash = scope_fingerprint(preview_scope_mode, preview_scope_ids)
         curr_hash = turns[0][2]
         prev_hash = turns[1][2]
         if prev_hash is None or curr_hash is None or prev_hash != curr_hash or curr_hash != preview_scope_hash:
@@ -1275,9 +1298,29 @@ def api_inference_confirm():
             )
         )
 
+    # Revalidate conversation's persisted retrieval scope immediately before provider dispatch.
+    current_saved_scope = get_conversation_scope(conn, session.user_id, conv_id)
+    if current_saved_scope is None:
+        return jsonify({"error": "Conversation not found."}), 404
+    current_saved_mode = current_saved_scope["scope_mode"]
+    current_saved_ids = (
+        tuple(current_saved_scope["active_document_ids"])
+        if current_saved_mode == "selected"
+        else None
+    )
+    if scope_fingerprint(current_saved_mode, current_saved_ids) != scope_fingerprint(
+        record.scope_mode, record.scope_document_ids
+    ):
+        return jsonify({
+            "error": (
+                "Conversation retrieval scope changed in another tab or request after preview. "
+                "Run a fresh search and preview before generating an answer."
+            )
+        }), 409
+
     if record.scope_mode == "selected":
         allowed_doc_set = set(record.scope_document_ids or ())
-        if any(c.document_id not in allowed_doc_set for c in revalidated):
+        if not allowed_doc_set or any(c.document_id not in allowed_doc_set for c in revalidated):
             return jsonify({
                 "error": "One or more previewed source excerpts fall outside the previewed document scope."
             }), 409

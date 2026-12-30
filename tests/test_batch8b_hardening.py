@@ -150,6 +150,11 @@ def test_followup_scope_privacy_and_outbound_payload(client, app_config):
         d2 = ingest_document(db, filename="d2.txt", raw_bytes=b"Orion depot is Cobalt.")
 
     conv_id = client.post("/api/conversations", headers=headers, json={"title": "Followup"}).json["conversation"]["id"]
+    assert client.put(
+        f"/api/conversations/{conv_id}/scope",
+        headers=headers,
+        json={"scope_mode": "selected", "document_ids": [d1.id]},
+    ).status_code == 200
 
     # Turn 1 under restricted scope [d1]
     s1 = client.post(
@@ -361,3 +366,162 @@ def test_v1_backup_restore_invalidates_sessions_and_preserves_auth(tmp_path):
         assert authenticate_user(db, "v1owner", "LegacyPass!12345") == 1
         assert db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 2
         assert retrieve_chunks(db, "Indigo")[0].excerpt == "Atlas warehouse is Indigo bay."
+
+
+def test_cross_tab_stale_inference_scope_rejected_before_dispatch(client, app_config):
+    calls = []
+
+    class FakeProvider:
+        def status(self):
+            return ProviderStatus(
+                name="tab_ext",
+                display_name="Tab External",
+                model="tab-1",
+                is_external=True,
+                configured=True,
+                note="Test",
+                max_output_tokens=512,
+            )
+
+        def generate(self, req: InferenceRequest) -> InferenceResponse:
+            calls.append(req.context.prompt_text)
+            return InferenceResponse(text="Answer [S1].", provider="tab_ext", model="tab-1")
+
+    client.application.extensions["provider_registry"]._providers["tab_ext"] = FakeProvider()
+    csrf = login_client(client)
+    headers = {"X-CSRF-Token": csrf}
+
+    client.post(
+        "/api/settings",
+        headers=headers,
+        json={"provider": "tab_ext", "external_inference_enabled": True},
+    )
+
+    with closing(connect_db(app_config.db_path)) as db:
+        d_inc = [ingest_document(db, filename=f"inc_{i}.txt", raw_bytes=f"Beacon fact {i} Copper".encode()).id for i in range(12)]
+        d_other = ingest_document(db, filename="other.txt", raw_bytes=b"Beacon fact 20 Obsidian").id
+
+    conv_id = client.post("/api/conversations", headers=headers, json={"title": "CrossTab"}).json["conversation"]["id"]
+    assert client.put(
+        f"/api/conversations/{conv_id}/scope",
+        headers=headers,
+        json={"scope_mode": "selected", "document_ids": d_inc},
+    ).status_code == 200
+
+    # Tab A searches and opens preview under [d_inc]
+    s = client.post(
+        "/api/search",
+        headers=headers,
+        json={"question": "Beacon Copper", "conversation_id": conv_id, "scope_mode": "selected", "document_ids": d_inc},
+    )
+    assert s.status_code == 200
+    chunk_id = s.json["sources"][0]["chunk_id"]
+    prev = client.post(
+        "/api/inference/preview",
+        headers=headers,
+        json={
+            "question": "Beacon Copper",
+            "conversation_id": conv_id,
+            "provider": "tab_ext",
+            "chunk_ids": [chunk_id],
+            "scope_mode": "selected",
+            "document_ids": d_inc,
+        },
+    )
+    assert prev.status_code == 200
+    preview_id = prev.json["preview"]["preview_id"]
+
+    # Tab B changes persisted scope of the same conversation to [d_other]
+    assert client.put(
+        f"/api/conversations/{conv_id}/scope",
+        headers=headers,
+        json={"scope_mode": "selected", "document_ids": [d_other]},
+    ).status_code == 200
+
+    # Tab A tries to preview again with outdated explicit IDs -> 409
+    stale_prev = client.post(
+        "/api/inference/preview",
+        headers=headers,
+        json={
+            "question": "Beacon Copper",
+            "conversation_id": conv_id,
+            "provider": "tab_ext",
+            "chunk_ids": [chunk_id],
+            "scope_mode": "selected",
+            "document_ids": d_inc,
+        },
+    )
+    assert stale_prev.status_code == 409
+    assert "scope changed" in stale_prev.json["error"].lower()
+
+    # Tab A tries to confirm the earlier preview -> 409 and ZERO provider calls
+    conf = client.post(
+        "/api/inference/confirm",
+        headers=headers,
+        json={"preview_id": preview_id, "provider": "tab_ext", "confirmed": True},
+    )
+    assert conf.status_code == 409
+    assert "scope changed" in conf.json["error"].lower()
+    assert calls == []
+
+
+def test_followup_reload_hashes_and_deleted_document_state(client, app_config):
+    csrf = login_client(client)
+    headers = {"X-CSRF-Token": csrf}
+
+    with closing(connect_db(app_config.db_path)) as db:
+        d1 = ingest_document(db, filename="one.txt", raw_bytes=b"Harbor crane Alpha").id
+        d2 = ingest_document(db, filename="two.txt", raw_bytes=b"Harbor crane Beta").id
+
+    conv_id = client.post("/api/conversations", headers=headers, json={"title": "ReloadCheck"}).json["conversation"]["id"]
+    assert client.put(
+        f"/api/conversations/{conv_id}/scope",
+        headers=headers,
+        json={"scope_mode": "selected", "document_ids": [d1, d2]},
+    ).status_code == 200
+    assert client.post(
+        "/api/search",
+        headers=headers,
+        json={"question": "Harbor crane", "conversation_id": conv_id, "scope_mode": "selected", "document_ids": [d1, d2]},
+    ).status_code == 200
+
+    # Matching scope -> data-last-q-scope-hash equals data-current-scope-hash
+    html_same = client.get(f"/?conversation_id={conv_id}").text
+    expected_hash = scope_fingerprint("selected", [d1, d2])
+    assert f'data-last-q-scope-hash="{expected_hash}"' in html_same
+    assert f'data-current-scope-hash="{expected_hash}"' in html_same
+
+    # Change scope to [d1] only -> reload shows differing hashes
+    assert client.put(
+        f"/api/conversations/{conv_id}/scope",
+        headers=headers,
+        json={"scope_mode": "selected", "document_ids": [d1]},
+    ).status_code == 200
+    html_changed = client.get(f"/?conversation_id={conv_id}").text
+    new_hash = scope_fingerprint("selected", [d1])
+    assert f'data-last-q-scope-hash="{expected_hash}"' in html_changed
+    assert f'data-current-scope-hash="{new_hash}"' in html_changed
+
+    # Partial deletion: select [d1, d2], delete d2 -> 1 of 1 documents (1 missing), still searchable
+    assert client.put(
+        f"/api/conversations/{conv_id}/scope",
+        headers=headers,
+        json={"scope_mode": "selected", "document_ids": [d1, d2]},
+    ).status_code == 200
+    assert client.delete(f"/api/documents/{d2}", headers=headers).status_code == 200
+    html_partial = client.get(f"/?conversation_id={conv_id}").text
+    assert "1 of 1 documents (1 missing)" in html_partial
+    assert f'data-scope-ids="[{d1}]"' in html_partial
+    assert 'data-missing-count="1"' in html_partial
+    s_partial = client.post("/api/search", headers=headers, json={"question": "Harbor crane", "conversation_id": conv_id})
+    assert s_partial.status_code == 200
+    assert s_partial.json["sources"][0]["document_id"] == d1
+
+    # Complete deletion: delete d1 -> 0 documents selected (2 missing), is-empty, restricted mode preserved
+    assert client.delete(f"/api/documents/{d1}", headers=headers).status_code == 200
+    html_empty = client.get(f"/?conversation_id={conv_id}").text
+    assert "0 documents selected (2 missing)" in html_empty
+    assert "is-empty" in html_empty
+    assert 'data-scope-ids="[]"' in html_empty
+    assert 'data-missing-count="2"' in html_empty
+    assert 'data-scope-mode="selected"' in html_empty

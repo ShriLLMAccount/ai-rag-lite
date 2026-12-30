@@ -547,8 +547,13 @@
     } catch (_e) {}
   }
   let totalDocsCount = scopePicker ? Number(scopePicker.dataset.totalDocs || 0) : 0;
+  let missingDocsCount = scopePicker ? Number(scopePicker.dataset.missingCount || 0) : 0;
   let lastQuestionScopeKey = scopePicker ? (scopePicker.dataset.lastQScopeHash || "") : "";
-  let scopeChangedSinceLastQuestion = false;
+  let currentScopeKey = scopePicker ? (scopePicker.dataset.currentScopeHash || "") : "";
+  let scopeChangedSinceLastQuestion = Boolean(
+    lastQuestionScopeKey && currentScopeKey && lastQuestionScopeKey !== currentScopeKey
+  );
+  let scopeApplySeq = 0;
 
   function updateFollowUpEligibility() {
     const followCb = document.getElementById("follow-up");
@@ -579,10 +584,13 @@
     if (appliedScopeMode === "all") {
       scopeToggleBtn.textContent = "All documents";
     } else if (empty) {
-      scopeToggleBtn.textContent = "0 documents selected";
+      scopeToggleBtn.textContent = missingDocsCount > 0
+        ? `0 documents selected (${missingDocsCount} missing)`
+        : "0 documents selected";
     } else {
       const totalLabel = totalDocsCount || appliedScopeIds.size;
-      scopeToggleBtn.textContent = `${appliedScopeIds.size} of ${totalLabel} documents`;
+      const missingSuffix = missingDocsCount > 0 ? ` (${missingDocsCount} missing)` : "";
+      scopeToggleBtn.textContent = `${appliedScopeIds.size} of ${totalLabel} documents${missingSuffix}`;
     }
     const sendButton = document.getElementById("send-btn");
     if (sendButton && !searchInFlight) {
@@ -824,12 +832,22 @@
     scopeToggleBtn?.focus();
   });
   scopeApplyBtn?.addEventListener("click", async () => {
+    const seq = ++scopeApplySeq;
     const prevMode = appliedScopeMode;
-    const prevSorted = Array.from(appliedScopeIds).sort((a, b) => a - b).join(",");
-    appliedScopeMode = draftScopeMode;
-    appliedScopeIds = new Set(draftScopeIds);
-    const nextSorted = Array.from(appliedScopeIds).sort((a, b) => a - b).join(",");
-    if (prevMode !== appliedScopeMode || (appliedScopeMode === "selected" && prevSorted !== nextSorted)) {
+    const prevIds = new Set(appliedScopeIds);
+    const prevMissing = missingDocsCount;
+    const prevChanged = scopeChangedSinceLastQuestion;
+    const prevSorted = Array.from(prevIds).sort((a, b) => a - b).join(",");
+
+    const nextMode = draftScopeMode;
+    const nextIds = new Set(draftScopeIds);
+    const nextSorted = Array.from(nextIds).sort((a, b) => a - b).join(",");
+    const scopeDidChange = prevMode !== nextMode || (nextMode === "selected" && prevSorted !== nextSorted);
+
+    appliedScopeMode = nextMode;
+    appliedScopeIds = nextIds;
+    missingDocsCount = 0;
+    if (scopeDidChange) {
       scopeChangedSinceLastQuestion = true;
     }
     invalidatePendingPreview();
@@ -841,12 +859,19 @@
           method: "PUT",
           headers: headers(true),
           body: JSON.stringify({
-            scope_mode: appliedScopeMode,
-            document_ids: appliedScopeMode === "selected" ? Array.from(appliedScopeIds) : null,
+            scope_mode: nextMode,
+            document_ids: nextMode === "selected" ? Array.from(nextIds) : null,
           }),
         });
       } catch (err) {
-        showGlobalError(err.message);
+        if (seq === scopeApplySeq) {
+          appliedScopeMode = prevMode;
+          appliedScopeIds = prevIds;
+          missingDocsCount = prevMissing;
+          scopeChangedSinceLastQuestion = prevChanged;
+          updateScopeTriggerAndButtons();
+          showGlobalError(err.message || "Failed to save document selection. Previous selection restored.");
+        }
       }
     }
   });
@@ -1187,6 +1212,7 @@
 
         if (data.scope_hash) {
           lastQuestionScopeKey = data.scope_hash;
+          currentScopeKey = data.scope_hash;
           scopeChangedSinceLastQuestion = false;
         }
         byId("follow-up").checked = false;

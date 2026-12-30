@@ -1,6 +1,6 @@
 # ai-rag-lite development checkpoint
 
-Updated 2026-12-30 · Batch 8 + 8B implemented (uncommitted for independent review)
+Updated 2026-12-30 · Batch 8C remediations applied (uncommitted on `feature/folders-multi-document`, base `e0925c1`)
 
 ## Resume here
 
@@ -21,7 +21,7 @@ Baseline HEAD is `e154219` on branch `feature/folders-multi-document`. All Batch
 - **Retrieval evaluation** (`scripts/evaluate.py`): Recall@1 `0.9135`, Recall@3 `0.9615`, Recall@4 `0.9615`, MRR@4 `0.9615`, mean `0.282 ms`, p95 `1.112 ms`.
 - **Standard benchmark** (`scripts/benchmark.py`, 20 × 50 KiB docs, 30 queries): Startup `93.1 ms`, ingestion `2.47 ms/doc`, retrieval avg `2.646 ms` (p95 `3.054 ms`), idle RSS `39.0 MiB`, current RSS `43.3 MiB`, peak RSS (`VmHWM`) **`54.4 MiB`** (fixed `ru_maxrss` parent-inheritance artifact).
 - **Scale check** (`scripts/scale_check.py`, Waitress, 1,000 synthetic docs): Startup `353.44 ms`, idle `40.1 MiB`, 1,000-doc retrieval avg `5.485 ms`, Waitress RSS `57.1 MiB` (`58,436 KiB`).
-- **Batch 8B hardening**: Added `messages.scope_hash` fail-closed follow-up scope privacy, updated `tests/workspace.js` for the new multi-document selector, added `tests/test_batch8b_hardening.py` (WAL migration, duplicate/auth/citation preservation, malformed/future schema rejection, follow-up privacy), and switched Linux peak RSS measurement to `/proc/self/status` `VmHWM`.
+- **Batch 8C remediations**: Fixed `tests/workspace.js` fake DOM (`value`, `checked`, `className`) and `PUT /scope` `setImmediate` sequencing; added server-side cross-tab scope revalidation on preview and confirm (`409`, zero provider calls) plus client PUT rollback/seq guard; fixed follow-up eligibility after page reload (`data-current-scope-hash` vs `data-last-q-scope-hash`); fixed deleted-document active/missing counts and empty-active disabling; clarified transactional migration rollback vs. fresh-directory v1 downgrade docs.
 - **Unverified locally**: Executing `tests/workspace.js` and `tests/settings.js` (Node.js unavailable), real Chromium browser automation, Docker image build, Railway deployment upgrade, and live Gemini API calls.
 
 ## Operational state
