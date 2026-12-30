@@ -346,6 +346,20 @@ async function run() {
   assert.equal(messages.children.length, count);
   assert.ok(!bar.classes.has("hidden") && preview.disabled);
 
+  // A pending scope write must block a second write and keyboard submission.
+  const saving = applyDocs([3]);
+  await new Promise(resolve => setImmediate(resolve));
+  const scopeWrite = next("/api/conversations/7/scope");
+  assert.ok(toggleBtn.disabled && sendBtn.disabled);
+  await scopeApply.events.click();
+  await search("blocked during save");
+  assert.equal(requests.length, 0);
+  reply(scopeWrite, { error: "Save failed" }, 503);
+  await saving;
+  assert.equal(toggleBtn.textContent, "All documents");
+  assert.ok(!toggleBtn.disabled && !sendBtn.disabled);
+  assert.equal(el("global-error").textContent, "Save failed");
+
   // Deletion warning check
   let notice;
   global.confirm = text => { notice = text; return false; };
@@ -379,6 +393,24 @@ async function run() {
   await expired;
   assert.equal(window.location.redirect, "/login");
   assert.equal(sendBtn.disabled, false);
+
+  // Reload a restricted conversation whose only selected document was deleted.
+  elements.clear();
+  Object.assign(el("scope-picker").dataset, {
+    scopeMode: "selected", scopeIds: "[]", missingCount: "1", totalDocs: "3",
+  });
+  el("scope-popover").classList.add("hidden");
+  delete require.cache[require.resolve("../app/static/js/app.js")];
+  require("../app/static/js/app.js");
+  reply(next("/api/folders"), sampleFolders);
+  assert.ok(el("send-btn").disabled && el("preview-ai-btn").disabled);
+  assert.equal(el("scope-toggle-btn").textContent, "0 documents selected (1 missing)");
+  const reopen = el("scope-toggle-btn").events.click();
+  reply(next("/api/folders"), sampleFolders);
+  reply(next("/api/documents/all-ids"), sampleDocs);
+  await reopen;
+  assert.ok(!el("scope-popover").classList.contains("hidden"));
+  assert.equal(typeof el("question-form").events.submit, "function");
 }
 
 process.exitCode = 1;

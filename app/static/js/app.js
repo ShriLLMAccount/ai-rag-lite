@@ -527,6 +527,7 @@
 
   // Hierarchical multi-document retrieval scope picker
   const scopePicker = document.getElementById("scope-picker");
+  const previewBtn = document.getElementById("preview-ai-btn");
   const scopeToggleBtn = document.getElementById("scope-toggle-btn");
   const scopePopover = document.getElementById("scope-popover");
   const scopeSearch = document.getElementById("scope-search");
@@ -553,7 +554,7 @@
   let scopeChangedSinceLastQuestion = Boolean(
     lastQuestionScopeKey && currentScopeKey && lastQuestionScopeKey !== currentScopeKey
   );
-  let scopeApplySeq = 0;
+  let scopeSavePending = false;
 
   function updateFollowUpEligibility() {
     const followCb = document.getElementById("follow-up");
@@ -580,6 +581,7 @@
   function updateScopeTriggerAndButtons() {
     if (!scopeToggleBtn) return;
     const empty = isEmptySelection(appliedScopeMode, appliedScopeIds);
+    scopeToggleBtn.disabled = scopeSavePending;
     scopeToggleBtn.classList.toggle("is-empty", empty);
     if (appliedScopeMode === "all") {
       scopeToggleBtn.textContent = "All documents";
@@ -594,7 +596,7 @@
     }
     const sendButton = document.getElementById("send-btn");
     if (sendButton && !searchInFlight) {
-      sendButton.disabled = empty;
+      sendButton.disabled = empty || scopeSavePending;
       sendButton.title = empty ? "Select at least one document to enable search." : "";
     }
     if (empty && previewBtn) {
@@ -779,6 +781,7 @@
 
   if (scopeToggleBtn && scopePopover) {
     scopeToggleBtn.addEventListener("click", async () => {
+      if (scopeSavePending) return;
       if (!scopePopover.classList.contains("hidden")) {
         draftScopeMode = appliedScopeMode;
         draftScopeIds = new Set(appliedScopeIds);
@@ -832,7 +835,10 @@
     scopeToggleBtn?.focus();
   });
   scopeApplyBtn?.addEventListener("click", async () => {
-    const seq = ++scopeApplySeq;
+    // Serialize writes from this page. Ignoring stale responses cannot undo
+    // a late PUT that overwrites the newer selection on the server.
+    if (scopeSavePending) return;
+    scopeSavePending = Boolean(activeConvId);
     const prevMode = appliedScopeMode;
     const prevIds = new Set(appliedScopeIds);
     const prevMissing = missingDocsCount;
@@ -864,14 +870,14 @@
           }),
         });
       } catch (err) {
-        if (seq === scopeApplySeq) {
-          appliedScopeMode = prevMode;
-          appliedScopeIds = prevIds;
-          missingDocsCount = prevMissing;
-          scopeChangedSinceLastQuestion = prevChanged;
-          updateScopeTriggerAndButtons();
-          showGlobalError(err.message || "Failed to save document selection. Previous selection restored.");
-        }
+        appliedScopeMode = prevMode;
+        appliedScopeIds = prevIds;
+        missingDocsCount = prevMissing;
+        scopeChangedSinceLastQuestion = prevChanged;
+        showGlobalError(err.message || "Failed to save document selection. Previous selection restored.");
+      } finally {
+        scopeSavePending = false;
+        updateScopeTriggerAndButtons();
       }
     }
   });
@@ -1110,7 +1116,6 @@
 
   const pendingBar = document.getElementById("pending-action-bar");
   const pendingSummary = document.getElementById("pending-summary");
-  const previewBtn = document.getElementById("preview-ai-btn");
   const previewDialog = document.getElementById("preview-dialog");
   const previewBody = document.getElementById("preview-body");
   const previewNote = document.getElementById("preview-privacy-note");
@@ -1124,7 +1129,7 @@
   if (questionForm) {
     questionForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      if (searchInFlight) return;
+      if (searchInFlight || scopeSavePending) return;
       if (isEmptySelection(appliedScopeMode, appliedScopeIds)) {
         showGlobalError("Select at least one document before searching.");
         return;
